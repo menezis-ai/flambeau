@@ -17,6 +17,12 @@ Flambeau stores every chunk and every extracted graph fact under its owning docu
 pip install flambeau
 ```
 
+Or via the official Homebrew tap (macOS / Linux):
+
+```bash
+brew install menezis-ai/tap/flambeau
+```
+
 ## Core Architecture
 
 - **Unified `:Chunk_{ws}` node:** Single source of truth for chunk text, metadata, dense HNSW vector (`vec_{ws}_unified_chunks`), and native Memgraph Tantivy full-text index (`txt_{ws}_chunks` on `(content, folded_terms)` for compact diacritic recall without duplicating text).

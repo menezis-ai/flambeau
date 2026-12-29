@@ -11,7 +11,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 # Encoded to prevent self-matching while enforcing exact case-insensitive checks.
-FORBIDDEN_TERMS = tuple(
+STRICT_FORBIDDEN_TERMS = tuple(
     "".join(parts)
     for parts in (
         ("b", "np"),
@@ -26,11 +26,15 @@ FORBIDDEN_TERMS = tuple(
         ("it", "ga"),
         ("sigi", "lum"),
         ("bun", "ker"),
-        ("light", "rag"),
         ("tw", "in"),
         ("ses", "hat"),
     )
 )
+# Competitor name allowed ONLY in top-level comparative SEO/LLM docs, never in src/ or tests/.
+COMPARATIVE_COMPETITOR_TERM = "".join(("light", "rag"))
+COMPARATIVE_SEO_DOCS = frozenset({"README.md", "llms.txt"})
+
+FORBIDDEN_TERMS = (*STRICT_FORBIDDEN_TERMS, COMPARATIVE_COMPETITOR_TERM)
 FORBIDDEN_TERM_RE = re.compile(
     r"(?:^|[^a-z0-9])("
     + "|".join(re.escape(t) for t in FORBIDDEN_TERMS)
@@ -105,7 +109,12 @@ def test_zero_forbidden_internal_or_client_terms_in_all_tracked_files():
         text = path.read_text(encoding="utf-8", errors="ignore")
         low = text.lower()
         rel = str(path.relative_to(ROOT))
-        for term in FORBIDDEN_SUBSTRINGS:
+        terms = (
+            STRICT_FORBIDDEN_TERMS
+            if rel in COMPARATIVE_SEO_DOCS
+            else FORBIDDEN_SUBSTRINGS
+        )
+        for term in terms:
             if term in low:
                 for lineno, line in enumerate(text.splitlines(), 1):
                     if term in line.lower():
@@ -114,3 +123,14 @@ def test_zero_forbidden_internal_or_client_terms_in_all_tracked_files():
                         )
                         break
     assert not violations, "IP boundary leak detected:\n" + "\n".join(violations)
+
+
+def test_llms_txt_present_and_uses_absolute_links():
+    llms = (ROOT / "llms.txt").read_text(encoding="utf-8")
+    assert "# Flambeau" in llms
+    assert "https://flambeau.dev" in llms
+    assert "https://github.com/menezis-ai/flambeau" in llms
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    # Ensure PyPI-safe rendering: no relative markdown links like ](LICENSE) or ](./...)
+    rel_links = re.findall(r"\]\((?!https?://|#|mailto:)[^)]+\)", readme)
+    assert not rel_links, f"Relative links found in README.md: {rel_links}"

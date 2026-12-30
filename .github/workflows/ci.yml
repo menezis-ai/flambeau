@@ -102,7 +102,7 @@ jobs:
         run: |
           python -m venv /tmp/flambeau-wheel-check
           /tmp/flambeau-wheel-check/bin/pip install dist/flambeau-*.whl
-          /tmp/flambeau-wheel-check/bin/python -c "import flambeau; assert flambeau.__version__ == '1.0.0'"
+          /tmp/flambeau-wheel-check/bin/python -c "import importlib.metadata, flambeau; assert flambeau.__version__ == importlib.metadata.version('flambeau')"
           /tmp/flambeau-wheel-check/bin/flambeau --help
           sha256sum dist/flambeau-*.whl
 
@@ -111,3 +111,16 @@ jobs:
         with:
           name: flambeau-wheel
           path: dist/flambeau-*.whl
+
+  rust-crate:
+    name: Rust Crate (crates/flambeau)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Test, clippy & package Rust crate
+        working-directory: crates/flambeau
+        run: |
+          cargo test
+          cargo clippy --all-targets -- -D warnings
+          cargo doc --no-deps

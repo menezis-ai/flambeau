@@ -11,6 +11,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
+from . import __version__
 from .config import FlambeauConfig, RetrievalFilters
 from .runtime import FlambeauRuntime
 from .spi import AdmissionRejected, PluginRegistry
@@ -70,14 +71,14 @@ def create_app(
 
     app = FastAPI(
         title="Flambeau",
-        version="1.0.0",
+        version=__version__,
         description="Document-owned graph and hybrid retrieval engine",
         lifespan=lifespan,
     )
 
     @app.get("/health")
     async def health() -> dict[str, str]:
-        return {"status": "ok", "engine": "flambeau", "version": "1.0.0"}
+        return {"status": "ok", "engine": "flambeau", "version": __version__}
 
     @app.post("/v2/documents")
     async def ingest_document(body: DocumentIngestBody) -> dict[str, Any]:

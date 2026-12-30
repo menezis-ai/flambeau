@@ -667,7 +667,9 @@ def test_http_v2_admission_multi_folder_deletion_and_conflict_streaming(monkeypa
         with TestClient(app) as tc:
             tc.portal.call(rt.initialize)
             with FlambeauClient(tc) as sdk:
-                assert sdk.health()["version"] == "1.0.0"
+                from flambeau import __version__
+
+                assert sdk.health()["version"] == __version__
 
                 # AdmissionRejected -> 403
                 r403 = tc.post(

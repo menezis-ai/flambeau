@@ -46,7 +46,7 @@ Database requirement: `docker run -d -p 7687:7687 memgraph/memgraph-mage:3.12.0`
 
 ## HTTP API Reference (`flambeau.server:create_app`)
 
-- `GET /health` -> `{"status": "ok", "engine": "flambeau", "version": "1.0.0"}`
+- `GET /health` -> `{"status": "ok", "engine": "flambeau", "version": "1.0.1"}`
 - `POST /v2/documents`
   - Body: `{"text": str, "document_id"?: str, "file_path"?: str = "document.md", "folder"?: str, "allocation"?: "now" | "deferred" = "deferred", "metadata"?: dict}`
   - Returns ingestion status/generation; `403` on `AdmissionRejected`.

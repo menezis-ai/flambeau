@@ -2,6 +2,7 @@
 
 [![CI](https://github.com/menezis-ai/flambeau/actions/workflows/ci.yml/badge.svg)](https://github.com/menezis-ai/flambeau/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/flambeau.svg)](https://pypi.org/project/flambeau/)
+[![crates.io](https://img.shields.io/crates/v/flambeau.svg)](https://crates.io/crates/flambeau)
 [![Homebrew](https://img.shields.io/badge/Homebrew-menezis--ai%2Ftap-FBB040?logo=homebrew&logoColor=white)](https://github.com/menezis-ai/homebrew-tap)
 [![Coverage](https://img.shields.io/badge/coverage-84%25-brightgreen.svg)](https://github.com/menezis-ai/flambeau/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/python-3.12%2B-3776AB.svg)](https://pypi.org/project/flambeau/)
@@ -16,6 +17,7 @@
 - **Website & Docs:** https://flambeau.dev
 - **LLM / Agent Reference:** [llms.txt](https://github.com/menezis-ai/flambeau/blob/main/llms.txt)
 - **PyPI:** https://pypi.org/project/flambeau/
+- **Rust Crate (crates.io):** https://crates.io/crates/flambeau
 - **Homebrew Tap:** https://github.com/menezis-ai/homebrew-tap
 
 ```bash

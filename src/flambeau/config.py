@@ -176,8 +176,35 @@ class RetrievalFilters:
             not self.has_doc
             and not self.has_tag
             and not self.has_property
+            and self.property_doc_ids is None
             and self.min_score <= 0.0
         )
+
+
+class _AutomaticDimension(int):
+    """Keep the numeric public default distinct from an explicit 1536."""
+
+
+DEFAULT_EMBEDDING_DIM = _AutomaticDimension(1536)
+
+
+def embedding_dim_from_env() -> int:
+    raw = os.getenv("EMBEDDING_DIM")
+    if raw is None:
+        return DEFAULT_EMBEDDING_DIM
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise ValueError("EMBEDDING_DIM must be a positive integer") from exc
+
+
+def requested_embedding_dim(value: int) -> int | None:
+    """Return a required dimension or defer to the workspace during migration."""
+    if isinstance(value, _AutomaticDimension):
+        return None
+    if type(value) is not int or value <= 0:
+        raise ValueError("EMBEDDING_DIM must be a positive integer")
+    return value
 
 
 @dataclass(frozen=True)
@@ -186,11 +213,11 @@ class FlambeauConfig:
 
     workspace: str = DEFAULT_WORKSPACE
     default_folder: str = "default"
-    embedding_dim: int = 1024
+    embedding_dim: int = DEFAULT_EMBEDDING_DIM
     max_embed_tokens: int = 8192
     chunk_token_size: int = 1200
     chunk_overlap_token_size: int = 100
-    cosine_threshold: float = 0.2
+    cosine_threshold: float = 0.0
     embedding_batch_num: int = 10
     llm_model: str = "gpt-4o-mini"
     embedding_model: str = "text-embedding-3-small"
@@ -217,16 +244,31 @@ class FlambeauConfig:
     block_boundaries_key: str = "flambeau_block_boundaries"
     blocks_jsonl_key: str = "flambeau_blocks_jsonl"
 
+    def __post_init__(self) -> None:
+        validate_identifier(self.workspace, "workspace")
+        validate_identifier(self.default_folder, "folder")
+        requested_embedding_dim(self.embedding_dim)
+        if self.embedding_batch_num <= 0:
+            raise ValueError("EMBEDDING_BATCH_NUM must be positive")
+        if self.max_embed_tokens <= 0:
+            raise ValueError("MAX_EMBED_TOKENS must be positive")
+        if not 0 <= self.chunk_overlap_token_size < self.chunk_token_size:
+            raise ValueError("Expected 0 <= CHUNK_OVERLAP_SIZE < CHUNK_SIZE")
+        if not 0.0 <= self.cosine_threshold <= 1.0:
+            raise ValueError("COSINE_THRESHOLD must be between 0 and 1")
+
     @classmethod
     def from_env(cls) -> FlambeauConfig:
         return cls(
             workspace=resolve_workspace(),
             default_folder=os.getenv("FLAMBEAU_DEFAULT_FOLDER", "default"),
-            embedding_dim=int(os.getenv("EMBEDDING_DIM", "1024")),
+            embedding_dim=embedding_dim_from_env(),
             max_embed_tokens=int(os.getenv("MAX_EMBED_TOKENS", "8192")),
             chunk_token_size=int(os.getenv("CHUNK_SIZE", "1200")),
             chunk_overlap_token_size=int(os.getenv("CHUNK_OVERLAP_SIZE", "100")),
-            cosine_threshold=float(os.getenv("COSINE_THRESHOLD", "0.2")),
+            cosine_threshold=float(
+                os.getenv("COSINE_THRESHOLD", str(cls.cosine_threshold))
+            ),
             embedding_batch_num=int(os.getenv("EMBEDDING_BATCH_NUM", "10")),
             llm_model=os.getenv("LLM_MODEL", "gpt-4o-mini"),
             embedding_model=os.getenv("EMBEDDING_MODEL", "text-embedding-3-small"),
@@ -240,7 +282,11 @@ class FlambeauConfig:
 
 
 def validate_identifier(value: str, name: str = "identifier") -> str:
-    if not isinstance(value, str) or not value or not _VALID_IDENTIFIER_RE.match(value):
+    if (
+        not isinstance(value, str)
+        or not value
+        or not _VALID_IDENTIFIER_RE.fullmatch(value)
+    ):
         raise ValueError(
             f"Invalid {name}: {value!r} — only ASCII alphanumerics and underscores allowed"
         )

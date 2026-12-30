@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Opt-in Flambeau query orchestration over scoped Memgraph stores (ADR 013).
+"""Compatibility query engine for hosts supplying their own storage and model adapters.
 
-All five modes share one scoped context, citation format and model policy.
+Its naive, local, global, hybrid and mix modes belong to FlambeauQueryEngine.
+The HTTP v2 API calls FlambeauRuntime.retrieve and the cascade module.
 """
 
 from __future__ import annotations
@@ -31,7 +32,7 @@ from .native_graph import entity_context, relation_context, search_facts
 
 
 class _NoopExternalSearch:
-    """Default no-op external search adapter when no external vector plugin is attached."""
+    """Default adapter for callers without an external search provider."""
 
     @staticmethod
     def current_search_status():
@@ -62,7 +63,7 @@ es = _NoopExternalSearch()
 
 
 def set_external_search_adapter(adapter) -> None:
-    """Attach an optional external vector-search adapter (e.g. via private SPI)."""
+    """Install a process-wide search adapter for FlambeauQueryEngine."""
     global es
     es = adapter if adapter is not None else _NoopExternalSearch()
 
@@ -476,7 +477,7 @@ class FlambeauQueryEngine:
         return await self._query(query.strip(), param, answer=True)
 
     async def aquery(self, query, param):
-        """The standalone server's legacy /query returns only the answer."""
+        """Return only the content of a non-streaming response."""
         result = await self.aquery_llm(query, param)
         return result["llm_response"]["content"]
 
@@ -550,7 +551,7 @@ class FlambeauQueryEngine:
 
     async def _graph(self, query, param, projection, answer):
         rag = self.rag
-        # A filtered /data retry reuses only query inputs, never retrieved evidence.
+        # A filtered retry reuses only query inputs, never retrieved evidence.
         if param.mode == "mix" and self._mix_inputs and self._mix_inputs[0] == query:
             _, low, high, vectors = self._mix_inputs
         else:

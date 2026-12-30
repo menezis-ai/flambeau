@@ -124,7 +124,13 @@ def test_headless_server_strict_buffered_streaming_and_client():
         return_value={
             "passages": [{"n": 1, "text": "AB-4821 : rotation des clés KMS."}],
             "sources": [
-                {"n": 1, "document_id": "d1", "chunk_id": "c1", "file_path": "r.md"}
+                {
+                    "n": 1,
+                    "document_id": "d1",
+                    "chunk_id": "c1",
+                    "file_path": "r.md",
+                    "generation": "g1",
+                }
             ],
             "doc_generations": {"d1": "g1"},
             "meta": {
@@ -137,6 +143,14 @@ def test_headless_server_strict_buffered_streaming_and_client():
                     "search": 0.8,
                     "llm": 0.0,
                 },
+                "graph": {
+                    "entity_keys": 0,
+                    "relation_keys": 0,
+                    "hops": 0,
+                    "facts_hydrated": 0,
+                    "passages_added": 0,
+                    "limited": False,
+                },
                 "context_tokens": 12,
             },
         }
@@ -146,7 +160,7 @@ def test_headless_server_strict_buffered_streaming_and_client():
             "status": "citation_validation_failed",
             "answer": "",
             "sources": [],
-            "meta": {"strategy_used": "fast"},
+            "meta": rt.retrieve.return_value["meta"],
             "deltas": [{"type": "delta", "text": "MUST NOT LEAK"}],
         }
     )

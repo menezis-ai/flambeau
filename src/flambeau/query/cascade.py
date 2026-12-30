@@ -139,14 +139,24 @@ def fuse_rrf(
 
 
 def augment_with_graph(
-    fast_chunks: list[dict[str, Any]], graph_chunks: list[dict[str, Any]]
+    fast_chunks: list[dict[str, Any]],
+    graph_chunks: list[dict[str, Any]],
+    *,
+    top_k: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Preserve fast RRF winners first, appending novel graph-discovered chunks."""
+    """Keep the RRF winner and reserve up to a third of a full page for new evidence."""
     seen: set[str] = set()
-    out: list[dict[str, Any]] = []
-    for row in (*fast_chunks, *graph_chunks):
-        cid = row["chunk_id"]
-        if cid not in seen:
-            seen.add(cid)
-            out.append(row)
-    return out
+
+    def novel(rows):
+        for row in rows:
+            if row["chunk_id"] not in seen:
+                seen.add(row["chunk_id"])
+                yield row
+
+    fast = list(novel(fast_chunks[:top_k]))
+    graph = list(novel(graph_chunks))
+    if top_k is None:
+        return fast + graph
+    available = max(top_k - len(fast), max(1, top_k // 3) if top_k > 1 else 0)
+    graph = graph[:available]
+    return fast[: top_k - len(graph)] + graph

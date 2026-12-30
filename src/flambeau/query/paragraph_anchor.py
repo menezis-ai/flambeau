@@ -1,48 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Intra-chunk paragraph anchoring for Flambeau citations (phases A and B1).
+"""Optional paragraph and block offsets for a numbered citation.
 
-Design record: ``docs/adr/008-paragraph-citation-anchor.md``. Flambeau cites at the
-chunk; this module locates the paragraph *inside* the already-stored chunk
-content that most plausibly supports a ``[n]`` citation, without any extra
-LLM call and without retaining anything new (offsets only, never paragraph
-text — returning paragraph bodies was rejected because the App persists
-whole threads to localStorage).
+Callers supply the cited answer and candidate chunks. The collector keeps
+bounded sets of tokens per citation. The scorer compares lexical overlap
+across candidates and reduces confidence for close matches. It omits hints
+when evidence is incomplete or confidence is too low. A trailing references
+section is included if the caller passes it to the collector.
 
-Three cooperating pieces, all pure (no I/O, no LLM — mutmut-eligible):
-
-- :func:`split_paragraphs` — deterministic blank-line split with offsets
-  into the ORIGINAL string, so ``content[start:end]`` is verifiable by any
-  consumer. The string is never normalized in place (CRLF handled by the
-  separator pattern, not by rewriting).
-- :class:`CitationEvidenceCollector` — bounded lexical collector for the
-  answer sentences carrying ``[n]`` markers. Never materialises the answer:
-  it keeps only normalized token sets, citation ids and overflow flags,
-  bounded by the three §5.1 caps (:data:`MAX_TOKEN_CHARS`,
-  :data:`MAX_TOKENS_PER_SENTENCE`, :data:`MAX_EVIDENCE_TOKENS_TOTAL`).
-  Both the non-stream and the streaming query paths feed the same class so
-  the published anchor is identical on both (§5.1 parity requirement).
-- :func:`compute_anchor` — lexical-overlap scorer. One anchor per citation
-  (the best paragraph against the union of that citation's sentences), with
-  ``confidence`` penalized when the top-2 paragraphs are close (dispersed
-  evidence is exactly what the operator should be told about). Below
-  :data:`MIN_ANCHOR_CONFIDENCE`, or on incomplete (overflowed) evidence, no
-  anchor is produced — fail-soft, never a truncated result presented as
-  reliable.
-
-The anchor is an explicitly NON-authoritative hint (§9): consumers must
-render correctly without it, and enrichment failures upstream must leave
-the fail-closed source projection contract untouched.
-
-Known residual, accepted for phase A: the answer's trailing
-``### References`` block is part of the scored text (the server never
-strips it — that is the client's job on the joined stream), so reference
-list lines dilute the evidence union slightly. The confidence threshold is
-calibrated with that noise present. Phase B1 adds the STRUCTURAL election
-(:func:`compute_best_structural_anchor`, over ingestion-persisted
-``flambeau_block_boundaries``) which replaces the paragraph-splitting heuristic
-for seam-ingested chunks — but the References-block dilution sits on the
-EVIDENCE-collection side, shared by both methods, so it remains an accepted
-residual for structural anchors too.
+Offsets index the unmodified Python string. They are hints for highlighting,
+independent of the citation checks performed by the HTTP v2 answer route.
 """
 
 from __future__ import annotations
@@ -52,23 +18,15 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
-# §5.1 caps — bound collector memory independently of answer length and
-# citation rate. Exceeding any of them marks the affected citation
-# incomplete, which suppresses its anchor (fail-soft) instead of scoring a
-# truncation presented as reliable.
+# Suppress affected anchors when a collection limit is reached.
 MAX_TOKEN_CHARS = 64
 MAX_TOKENS_PER_SENTENCE = 256
 MAX_EVIDENCE_TOKENS_TOTAL = 4096
 
-# Minimum post-penalty confidence to publish an anchor. Calibrated on the
-# unit corpus in tests/test_server/test_paragraph_anchor.py — a cited
-# sentence paraphrasing one paragraph lands well above; evidence spread
-# evenly across paragraphs lands below.
+# Minimum confidence after the runner-up penalty.
 MIN_ANCHOR_CONFIDENCE = 0.2
 
 ANCHOR_METHOD_LEXICAL = "lexical_overlap"
-# Phase B1: elected over ingestion-persisted block boundaries instead
-# of the runtime paragraph split — real document structure, same contract.
 ANCHOR_METHOD_STRUCTURAL = "structural_block"
 
 # Unprocessed tail kept between feed() calls: at most one in-flight token
@@ -96,11 +54,7 @@ class Paragraph:
 
 @dataclass(frozen=True)
 class CitationEvidence:
-    """Bounded lexical evidence for one ``[n]`` citation.
-
-    ``incomplete`` is True when any §5.1 cap was hit while collecting: the
-    scorer must then omit the anchor rather than score a truncation.
-    """
+    """Collected tokens for one citation. Incomplete evidence suppresses the hint."""
 
     tokens: frozenset[str]
     incomplete: bool = False
@@ -150,14 +104,10 @@ def _normalized_tokens(text: str) -> list[str]:
 
 
 class CitationEvidenceCollector:
-    """Incremental, bounded collector of per-citation lexical evidence.
+    """Collect lexical evidence from an answer in one or more fragments.
 
-    Feed it the SAME safe text the operator reads (the marker-stripper
-    output on the streaming path, ``clean_answer`` on the non-stream path)
-    and call :meth:`finalize` once. Feeding fragment-by-fragment or as one
-    string yields the same observable result: normal text is cut only at
-    delimiter characters, and a token run too long to be valid is flagged
-    as overflow on both shapes (which suppresses the anchor either way).
+    Call finalize once after feeding all fragments. Overlong tokens suppress
+    affected anchors even when split across several fragments.
     """
 
     def __init__(self) -> None:
@@ -271,23 +221,12 @@ def compute_best_anchor(
     candidates: list[tuple[str, str]],
     evidence: CitationEvidence,
 ) -> tuple[str, dict[str, Any]] | None:
-    """Elect ONE anchor across every chunk behind a reference, or None.
+    """Find the strongest supporting paragraph across candidate chunks.
 
-    Flambeau mints one ``reference_id`` per *file*, so several chunks of the
-    same document legitimately share ``[n]`` (PR #418 review, finding 1).
-    Scoring only the first chunk can publish a plausible-but-wrong anchor:
-    the election therefore runs over the paragraphs of ALL candidate chunks,
-    and the §5.1 top-2 penalty applies globally — a runner-up paragraph in
-    ANOTHER chunk lowers the confidence exactly like one in the same chunk
-    (duplicated content across chunks honestly suppresses the anchor).
-
-    ``candidates`` is ``[(chunk_id, content), …]``. Returns the winning
-    ``(chunk_id, anchor)`` pair so the caller can publish both atomically —
-    an anchor must never be attached to a chunk it was not scored in.
-
-    Offsets in the returned anchor are Unicode CODE POINTS in the winning
-    chunk's content (Python string indices) — JavaScript consumers must
-    slice on ``Array.from(content)``, not UTF-16 ``String.prototype.slice``.
+    Each candidate is a pair of chunk ID and content. The second-best score
+    reduces confidence even if the two paragraphs belong to different chunks.
+    Return the winning chunk ID with the offsets in Unicode code points.
+    JavaScript clients can slice Array.from(content) using those offsets.
     """
     if evidence.incomplete or not evidence.tokens:
         return None
@@ -327,17 +266,10 @@ def compute_best_structural_anchor(
     candidates: list[tuple[str, str, list[dict[str, Any]]]],
     evidence: CitationEvidence,
 ) -> tuple[str, dict[str, Any]] | None:
-    """Elect over ingestion-persisted block boundaries (phase B1).
+    """Score caller-supplied block boundaries using the paragraph scoring rule.
 
-    Same election, penalty and floor as :func:`compute_best_anchor`, but the
-    segments are the ``flambeau_block_boundaries`` the preconverted-parse
-    seam persisted at ingestion — real document structure instead of a
-    runtime paragraph heuristic. ``candidates`` is
-    ``[(chunk_id, content, boundaries), …]``. A chunk whose boundary list is
-    malformed (non-int offsets, out of range, inverted) contributes NO
-    segments — plan §6 point 3: a malformed sidecar yields no structural
-    anchor, never a fabricated one. Callers fall back to the lexical
-    election when this returns None.
+    Each candidate contains the chunk ID, content and a list of start/end
+    offsets. A malformed boundary list excludes the entire chunk.
     """
     if evidence.incomplete or not evidence.tokens:
         return None
@@ -358,12 +290,7 @@ def _elect_best_segment(
     evidence: CitationEvidence,
     method: str,
 ) -> tuple[str, dict[str, Any]] | None:
-    """Shared election core: containment scoring + §5.1 top-2 penalty.
-
-    One implementation for both methods so the lexical and structural
-    variants can never drift on scoring, tie-breaking or the confidence
-    floor.
-    """
+    """Score all segments and reduce confidence for a close runner-up."""
     best: tuple[int, str, tuple[int, int], int] | None = None
     best_score = 0.0
     second_score = 0.0
@@ -371,7 +298,7 @@ def _elect_best_segment(
         for segment_idx, (start, end) in enumerate(segments):
             score = _containment(evidence.tokens, content[start:end])
             # Deterministic winner: strict > keeps the first segment in
-            # envelope order when scores tie (§5.1 contract).
+            # input order when scores tie.
             if best is None or score > best_score:
                 if best is not None:
                     second_score = max(second_score, best_score)
@@ -396,13 +323,10 @@ def _elect_best_segment(
 
 
 def compute_anchor(content: str, evidence: CitationEvidence) -> dict[str, Any] | None:
-    """Single-chunk convenience over :func:`compute_best_anchor`.
+    """Return a paragraph hint for one chunk when confidence is high enough.
 
-    Score = containment of the citation's evidence tokens in each
-    paragraph's token set. One anchor only (§5.1 contract decision):
-    ``confidence = best - 0.5 * second`` so evidence dispersed over two
-    close paragraphs is published with a measurably lower confidence — or
-    not at all, below :data:`MIN_ANCHOR_CONFIDENCE`.
+    Confidence is the highest token containment score minus half the second
+    highest score.
     """
     if not content:
         return None

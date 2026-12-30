@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Rank and expand the caller's document-scoped ADR 013 projection."""
+"""Rank and expand document-scoped projections for FlambeauQueryEngine."""
 
 import asyncio
 from itertools import zip_longest

@@ -1,22 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Extension Service Provider Interface (SPI) for Flambeau.
+"""Explicit extension registry for trusted application code.
 
-All enterprise or domain-specific behavior (custom parsers, admission policies,
-external vector stores, schema extensions, deletion hooks, scope predicates,
-activity sinks) attaches through these seven protocols without modifying the
-open-source core.
-
-Two security invariants are enforced directly in this module:
-1. ``validate_scope_predicates()`` rejects non-parameterized predicates,
-   unreferenced/missing ``$param`` keys, and Cypher DML/DDL keywords.
-2. ``bolt_write_tx_guard()`` / ``assert_outside_bolt_tx()`` guarantee that no
-   external network/vector I/O executes while a Memgraph write transaction is
-   open.
+The seven protocols have different entry points. See docs/operations.md for
+which methods run during HTTP requests and which need a host integration.
+Scope validation checks clause syntax and parameter bindings. The Bolt guard
+is cooperative: callers must invoke assert_outside_bolt_tx before remote I/O.
 """
 
 from __future__ import annotations
 
 import importlib.metadata
+import inspect
+import logging
 import re
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -24,6 +19,7 @@ from dataclasses import dataclass, field
 from typing import Any, Iterator, Protocol, Sequence, runtime_checkable
 
 ENTRY_POINT_GROUP = "flambeau.plugins"
+logger = logging.getLogger(__name__)
 
 _in_bolt_write_tx: ContextVar[bool] = ContextVar(
     "flambeau_in_bolt_write_tx", default=False
@@ -43,6 +39,15 @@ class ScopePredicateError(ValueError):
 
 class ExternalIOInsideBoltTransactionError(RuntimeError):
     """Raised when an external network/vector hook runs inside an open Bolt write tx."""
+
+
+class PostCommitError(RuntimeError):
+    """The database commit succeeded, but at least one external action failed."""
+
+    def __init__(self, removals: dict[str, Any], failed_hooks: Sequence[str]) -> None:
+        super().__init__("Removal committed, external cleanup incomplete")
+        self.removals = removals
+        self.failed_hooks = tuple(failed_hooks)
 
 
 class AdmissionRejected(RuntimeError):
@@ -126,7 +131,7 @@ class ScopePredicatePlugin(Protocol):
 
 @runtime_checkable
 class DocumentParserPlugin(Protocol):
-    """Provides custom document parsers on top of built-in UTF-8 / Markdown."""
+    """Used by ingest.parse.parse_document when passed a registry."""
 
     def supports(self, file_path: str, mime: str | None = None) -> bool: ...
 
@@ -148,7 +153,10 @@ class AdmissionPolicyPlugin(Protocol):
 
 @runtime_checkable
 class VectorBackendPlugin(Protocol):
-    """Optional external vector backend (remote I/O strictly outside Bolt tx)."""
+    """The runtime calls delete_docs after a physical removal.
+
+    Hosts manage index_window and search_dense. Native retrieval uses Memgraph.
+    """
 
     async def index_window(
         self, chunks: dict[str, dict[str, Any]], job: Any
@@ -163,7 +171,7 @@ class VectorBackendPlugin(Protocol):
 
 @runtime_checkable
 class DeletionHookPlugin(Protocol):
-    """Transactional and post-commit hooks around physical deletion."""
+    """Prepare physical deletes in Bolt and observe all committed removals."""
 
     async def before_commit_tx(
         self, tx: Any, workspace: str, removed_doc_ids: Sequence[str], folder: str
@@ -183,7 +191,7 @@ class SchemaPlugin(Protocol):
 
 @runtime_checkable
 class ActivitySinkPlugin(Protocol):
-    """Collects structured lifecycle and retrieval events."""
+    """Receives document-ingested and document-removed events."""
 
     async def record(self, kind: str, payload: dict[str, Any]) -> None: ...
 
@@ -202,7 +210,7 @@ class PluginRegistry:
 
     @classmethod
     def discover(cls) -> PluginRegistry:
-        """Discover plugins registered under ``flambeau.plugins`` entry points."""
+        """Load trusted instances, no-argument classes or synchronous factories."""
         registry = cls()
         eps = importlib.metadata.entry_points()
         selected = (
@@ -212,23 +220,30 @@ class PluginRegistry:
         )
         for ep in selected:
             plugin = ep.load()
-            if callable(plugin) and not isinstance(
-                plugin,
-                (
-                    ScopePredicatePlugin,
-                    DocumentParserPlugin,
-                    AdmissionPolicyPlugin,
-                    VectorBackendPlugin,
-                    DeletionHookPlugin,
-                    SchemaPlugin,
-                    ActivitySinkPlugin,
-                ),
+            # A class can structurally satisfy a runtime-checkable protocol
+            # even though its methods are still unbound.
+            if inspect.isclass(plugin) or (
+                callable(plugin)
+                and not isinstance(
+                    plugin,
+                    (
+                        ScopePredicatePlugin,
+                        DocumentParserPlugin,
+                        AdmissionPolicyPlugin,
+                        VectorBackendPlugin,
+                        DeletionHookPlugin,
+                        SchemaPlugin,
+                        ActivitySinkPlugin,
+                    ),
+                )
             ):
                 plugin = plugin()
             registry.register(plugin)
         return registry
 
     def register(self, plugin: Any) -> None:
+        if inspect.isclass(plugin):
+            raise TypeError("Register an initialized plugin instance")
         matched = False
         if isinstance(plugin, ScopePredicatePlugin):
             self.scope_predicates.append(plugin)
@@ -261,10 +276,19 @@ class PluginRegistry:
     ) -> list[str]:
         """Collect and strictly validate Cypher predicates from all scope plugins."""
         clauses: list[str] = []
+        bindings: dict[str, Any] = {}
         for plugin in self.scope_predicates:
-            raw = plugin.doc_predicates(folder, scope, params)
+            local: dict[str, Any] = {}
+            raw = plugin.doc_predicates(folder, scope, local)
+            collisions = local.keys() & (params.keys() | bindings.keys())
+            if collisions:
+                raise ScopePredicateError(
+                    f"Scope parameter name already in use: {sorted(collisions)}"
+                )
             if raw:
-                clauses.extend(validate_scope_predicates(raw, params))
+                clauses.extend(validate_scope_predicates(raw, local))
+                bindings.update(local)
+        params.update(bindings)
         return clauses
 
     async def run_external_vector_delete(
@@ -276,14 +300,42 @@ class PluginRegistry:
         await self.vector_backend.delete_docs(workspace, chunk_ids)
 
     async def run_deletion_after_commit(
-        self, workspace: str, removals: dict[str, Any]
+        self, workspace: str, removals: dict[str, Any], *, chunk_ids: Sequence[str] = ()
     ) -> None:
-        if not self.deletion_hooks:
-            return
+        """Attempt all cleanup callbacks before reporting a partial failure."""
         assert_outside_bolt_tx("DeletionHookPlugin.after_commit")
+        failed = []
+        if self.vector_backend is not None and chunk_ids:
+            try:
+                await self.run_external_vector_delete(workspace, chunk_ids)
+            except Exception as exc:
+                logger.error(
+                    "External vector cleanup failed after commit (%s)",
+                    type(exc).__name__,
+                )
+                failed.append("delete_docs")
         for hook in self.deletion_hooks:
-            await hook.after_commit(workspace, removals)
+            try:
+                await hook.after_commit(workspace, removals)
+            except Exception as exc:
+                logger.error(
+                    "Deletion hook %s failed after commit (%s)",
+                    type(hook).__name__,
+                    type(exc).__name__,
+                )
+                failed.append("after_commit")
+        if failed:
+            raise PostCommitError(removals, failed)
 
     async def emit_activity(self, kind: str, payload: dict[str, Any]) -> None:
+        """Telemetry is best-effort. A sink cannot roll back a completed operation."""
         for sink in self.activity_sinks:
-            await sink.record(kind, payload)
+            try:
+                await sink.record(kind, payload)
+            except Exception as exc:
+                logger.error(
+                    "Activity sink %s failed for %s (%s)",
+                    type(sink).__name__,
+                    kind,
+                    type(exc).__name__,
+                )

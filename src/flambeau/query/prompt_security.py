@@ -1,12 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Prompt boundary helpers for untrusted text.
+"""Shared helpers for handling untrusted document text.
 
-Stdlib-only and dependency-light BY DESIGN: the storage backends
-(``kv_impl`` / ``vector_impl`` — the public GitHub slice) import this to
-neutralize chunk content at ingestion (audit 2026-08-06, R-06), so it must
-not pull FastAPI/pydantic/reasoning dependencies. The reasoning
-layer keeps importing the same function through
-``reasoning.prompt_security`` (a re-export shim).
+Ingestion and key-value storage neutralize reserved tags. Answer prompts
+also mark retrieved context as untrusted. Neither step guarantees that a
+model will ignore every instruction in a passage.
 """
 
 from __future__ import annotations
@@ -28,18 +25,9 @@ def neutralize_reserved_tags(text: object) -> str:
 def neutralize_chunk_payloads(
     data: dict[str, Any],
 ) -> dict[str, Any]:
-    """Return upsert payloads with each string ``content`` tag-neutralized.
+    """Neutralize reserved tags in string content fields.
 
-    Audit 2026-08-06, R-06: chunk text is untrusted, attacker-writable
-    content that lands verbatim in LLM prompts. Neutralizing at the storage
-    boundary (ingestion) — rather than at query time — protects every
-    downstream consumer (generation prompts, reasoning rerank, chunk
-    display) without breaking the query cache. Items without a string
-    ``content`` pass through untouched. When no item requires neutralization,
-    ``data`` is returned as-is without copying. This stops delimiter forgery
-    only; it cannot stop natural-language instructions — see the system-prompt
-    doctrine patch (``registry._patch_untrusted_context_doctrine``) for the
-    complementary layer and its honest residual.
+    Copy only modified payloads and return the input unchanged when possible.
     """
     neutralized: dict[str, Any] | None = None
     for key, value in data.items():

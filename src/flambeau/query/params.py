@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Shared query parameters for the Flambeau API and retrieval engines."""
+"""Python parameter adapters for FlambeauQueryEngine.
+
+For HTTP v2 request models see flambeau.contracts.
+"""
 
 from __future__ import annotations
 
@@ -15,10 +18,7 @@ from .answer_language import (
 
 
 def answer_language_code(body: Any) -> str | None:
-    """Language the answer to ``body`` must use; ``None`` keeps the native rule.
-
-    ``None`` too when no answer is generated (``only_need_context``).
-    """
+    """Resolve the prompt language when the caller requests an answer."""
     if body.only_need_context:
         return None
     return resolve_answer_language(
@@ -31,20 +31,15 @@ def answer_language_code(body: Any) -> str | None:
 def _query_param_kwargs(
     body: Any, *, stream: bool = False, answer: bool = False
 ) -> dict[str, Any]:
-    """``QueryParam`` kwargs for ``body``.
+    """Translate a host request into QueryParam arguments.
 
-    ``answer=True`` marks a call whose Flambeau result is a generated answer:
-    the answer-language rule (issue #665) is then appended to the prompt's
-    additional instructions. Structured-data and L3 retrieval calls leave it
-    out, so their ``QueryParam`` stays byte-identical to the native one.
+    Generated answers can include a language rule in the user prompt.
     """
     param_kwargs: dict[str, Any] = {
         "mode": body.mode,
         "top_k": body.top_k,
         "only_need_context": body.only_need_context,
-        # The external model rejects prompt disclosure. Keep the downstream
-        # control pinned off as defense in depth for any internally constructed
-        # body that bypassed Pydantic validation.
+        # This engine does not expose a prompt-only mode.
         "only_need_prompt": False,
         "stream": stream,
     }
@@ -97,16 +92,7 @@ def _query_param_ctor_fields(query_param_cls: Any) -> set[str] | None:
 
 
 def _make_query_param(query_param_cls: Any, param_kwargs: dict[str, Any]) -> Any:
-    """Build a ``QueryParam`` that is resilient to upstream field churn.
-
-    Flambeau renames/removes ``QueryParam`` fields between minor releases
-    (e.g. ``history_turns`` was dropped, and ``tag_filter`` is an engine
-    extension never present upstream). Passing such a kwarg straight to the
-    constructor raises ``TypeError`` and 500s the whole query endpoint. We
-    instead route only constructor-known kwargs through ``__init__`` and apply
-    the rest as runtime attributes, so downstream code that understands them
-    still sees them and the request never crashes.
-    """
+    """Pass supported fields to the constructor and attach extras as attributes."""
     fields = _query_param_ctor_fields(query_param_cls)
     if fields is None:
         return query_param_cls(**param_kwargs)
@@ -129,7 +115,7 @@ __all__ = [
 
 @dataclasses.dataclass
 class QueryParam:
-    """Inputs consumed by the Flambeau retrieval and answer stages."""
+    """Inputs consumed by FlambeauQueryEngine."""
 
     mode: str = "mix"
     only_need_context: bool = False

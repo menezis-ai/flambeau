@@ -1,29 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Per-request answer language: catalogue, question detection, prompt rule.
+"""Optional answer-language instructions for the compatibility query engine.
 
-Issue #665. Flambeau's answer prompt only says "the response MUST be in the
-same language as the user query"; with an English question over a Spanish
-corpus the model regularly follows the Context instead. Flambeau therefore states
-the language explicitly, per request (``answer_language``):
-
-- an explicit code forces that language;
-- ``auto`` (the default) detects the language of the question here, on the
-  server, and states it. When the question is too short or too mixed to tell,
-  the most recent user turn of the conversation decides; when that is
-  undetermined too, no rule is added and Flambeau's native rule applies.
-
-Detection is a bounded, deterministic stdlib heuristic over a closed set of
-languages (no third-party detector: offline posture, supply chain). It counts
-function words that belong to exactly one language of the set, plus a few
-unambiguous characters. A capitalised word in mid-sentence is treated as part
-of a proper noun and ignored, so "Who built El Escorial?" stays English. A
-language wins only with at least one signal, strictly more than any other and
-at least twice the runner-up; a tie or a weak lead returns ``None`` rather
-than a coin flip.
-
-Stdlib only and at the package root, like ``_prompt_security``: the server
-query routes and the opt-in L3 synthesis share it without importing each
-other.
+An explicit language code wins. Automatic detection counts distinctive
+function words, letters and punctuation in a bounded sample. A tie or weak
+lead leaves the language undecided. The resolver then tries the most recent
+user message. The v2 answer prompt directly asks the model to follow the
+question's language.
 """
 
 from __future__ import annotations

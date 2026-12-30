@@ -3,10 +3,16 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 
-from ..config import RetrievalFilters, resolve_document_filter_paths
-from ..spi import PluginRegistry
+from ..config import (
+    RetrievalFilters,
+    resolve_document_filter_paths,
+    tag_label,
+    validate_identifier,
+)
+from ..spi import PluginRegistry, ScopePredicateError
 
 _CYPHER_AND = " AND "
 
@@ -19,7 +25,7 @@ def doc_conditions_single(
     plugins: PluginRegistry | None = None,
 ) -> list[str]:
     conds: list[str] = []
-    if filters.has_property:
+    if filters.has_property or filters.property_doc_ids is not None:
         if filters.property_doc_ids is None:
             raise ValueError("Property candidates must be resolved before retrieval")
         params["property_doc_ids"] = sorted(filters.property_doc_ids)
@@ -46,7 +52,10 @@ def doc_conditions_single(
             "(d.id IN $doc_any OR coalesce(d.file_path, '') IN $doc_any_paths)"
         )
     if plugins is not None and folder is not None:
-        conds.extend(plugins.collect_scope_predicates(folder, filters, params))
+        # A plugin may add alternatives within its own predicate, but cannot
+        # override document/folder restrictions or rebind a query parameter.
+        predicates = plugins.collect_scope_predicates(folder, filters, params)
+        conds.extend(f"({predicate})" for predicate in predicates)
     return conds
 
 
@@ -75,3 +84,48 @@ def tag_conditions(
     if group_conds:
         conds.append("(" + " OR ".join(group_conds) + ")")
     return conds
+
+
+@dataclass(frozen=True)
+class DocumentScope:
+    """The same predicate over `d` for every read in one retrieval snapshot."""
+
+    where: str
+    params: dict[str, Any]
+    tag_where: str
+
+    @classmethod
+    def compile(
+        cls,
+        folder: str,
+        filters: RetrievalFilters | None,
+        plugins: PluginRegistry | None = None,
+    ) -> DocumentScope:
+        selectors = filters or RetrievalFilters()
+        params = {"folder": validate_identifier(folder, "folder")}
+        tags = tag_conditions(selectors, params)
+        clauses = [
+            "d.status = 'processed'",
+            "d.__delete_claim IS NULL",
+            "(d.chunk_generation IS NULL OR d.chunk_generation = d.chunk_published_generation)",
+            *doc_conditions_single(selectors, params, folder=folder, plugins=plugins),
+        ]
+        return cls(_CYPHER_AND.join(clauses), params, _CYPHER_AND.join(tags))
+
+    def bind(self, **params: Any) -> dict[str, Any]:
+        collisions = self.params.keys() & params.keys()
+        if collisions:
+            raise ScopePredicateError(
+                f"Scope parameter already bound: {sorted(collisions)}"
+            )
+        return {**self.params, **params}
+
+    def tags(self, keep: str = "d") -> str:
+        if not self.tag_where:
+            return ""
+        label = tag_label(self.params["folder"])
+        return (
+            f" OPTIONAL MATCH (d)-[:TAGGED_WITH]->(__t:`{label}`) "
+            f"WITH {keep}, collect(DISTINCT toLower(__t.id)) AS __dtags "
+            f"WHERE {self.tag_where} "
+        )

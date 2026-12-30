@@ -1,53 +1,45 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Minimal headless FastAPI server exposing /v2/retrieve, /v2/answer, /v2/documents, /health."""
+"""Headless Flambeau service. Injected runtimes remain caller-owned."""
 
 from __future__ import annotations
 
-import json
+import os
 from contextlib import asynccontextmanager
-from typing import Annotated, Any, Literal
+from secrets import compare_digest
+from urllib.parse import unquote_to_bytes
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, StrictBool
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.security import APIKeyHeader
+from neo4j.exceptions import DriverError, Neo4jError
+from pydantic import TypeAdapter
 
-from . import __version__
-from .config import FlambeauConfig, RetrievalFilters
+from . import __version__, contracts
+from .config import FlambeauConfig
+from .contracts import AnswerBody, DocumentIngestBody, RetrieveBody, ScopeBody
+from .lifecycle import jobs
 from .runtime import FlambeauRuntime
-from .spi import AdmissionRejected, PluginRegistry
+from .spi import AdmissionRejected, PluginRegistry, PostCommitError, ScopePredicateError
 
-_BUDGETS = {"compact": 4, "standard": 8, "extended": 16}
-_Name = Annotated[str, Field(min_length=1, max_length=512)]
-_Strategy = Literal["auto", "fast", "deep"]
-
-
-class ScopeBody(BaseModel):
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-    docs: list[_Name] = Field(default_factory=list, max_length=100)
-    tags: list[_Name] = Field(default_factory=list, max_length=100)
+__all__ = [
+    "create_app",
+    "AnswerBody",
+    "DocumentIngestBody",
+    "RetrieveBody",
+    "ScopeBody",
+]
 
 
-class RetrieveBody(BaseModel):
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-    query: str = Field(min_length=1, max_length=4096)
-    folder: _Name | None = None
-    strategy: _Strategy = "auto"
-    budget: Literal["compact", "standard", "extended"] = "standard"
-    scope: ScopeBody = Field(default_factory=ScopeBody)
+def _error(description: str) -> dict:
+    return {"model": contracts.ErrorBody, "description": description}
 
 
-class AnswerBody(RetrieveBody):
-    stream: StrictBool = False
-
-
-class DocumentIngestBody(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    text: str = Field(min_length=1)
-    document_id: _Name | None = None
-    file_path: _Name = "document.md"
-    folder: _Name | None = None
-    allocation: Literal["now", "deferred"] = "deferred"
-    metadata: dict[str, Any] = Field(default_factory=dict)
+def _ndjson_schema() -> dict:
+    # Each line is a separate JSON document. Keep local definitions under
+    # components for code generators resolving references from the schema root.
+    return TypeAdapter(
+        contracts.Delta | contracts.Done | contracts.ConflictDone
+    ).json_schema(ref_template="#/components/schemas/{model}")
 
 
 def create_app(
@@ -57,31 +49,100 @@ def create_app(
     plugins: PluginRegistry | None = None,
 ) -> FastAPI:
     rt = runtime or FlambeauRuntime(config=config, plugins=plugins)
-    owns_runtime = runtime is None
+    api_key = os.getenv("FLAMBEAU_API_KEY")
+    if api_key is not None and (
+        not api_key.strip()
+        or not api_key.isascii()
+        or not api_key.isprintable()
+        or api_key != api_key.strip()
+    ):
+        raise ValueError("FLAMBEAU_API_KEY must be a non-empty ASCII header value")
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        if owns_runtime:
-            await rt.initialize()
-        try:
+        if runtime is not None:
             yield
-        finally:
-            if owns_runtime:
-                await rt.close()
+        else:
+            async with rt:
+                yield
 
     app = FastAPI(
         title="Flambeau",
         version=__version__,
-        description="Document-owned graph and hybrid retrieval engine",
+        description="Text retrieval and citation checks. Configure FLAMBEAU_API_KEY for a shared service key. Enforce per-user rights in the host application.",
         lifespan=lifespan,
     )
 
     @app.get("/health")
-    async def health() -> dict[str, str]:
-        return {"status": "ok", "engine": "flambeau", "version": __version__}
+    async def health() -> contracts.Health:
+        """Process liveness. No database or provider requests."""
+        return contracts.Health(status="ok", engine="flambeau", version=__version__)
 
-    @app.post("/v2/documents")
-    async def ingest_document(body: DocumentIngestBody) -> dict[str, Any]:
+    @app.get(
+        "/ready",
+        responses={503: _error("Database or embedding configuration unavailable")},
+    )
+    async def ready() -> contracts.Health:
+        """Check storage and local embedding settings without calling a model."""
+        try:
+            await rt.check_ready()
+        except Exception as exc:
+            raise HTTPException(
+                503, "Storage or embedding configuration unavailable"
+            ) from exc
+        return await health()
+
+    header = APIKeyHeader(name="X-API-Key", auto_error=False)
+
+    async def authenticate(value: str | None = Depends(header)):
+        if api_key is not None and (
+            not value or not compare_digest(value.encode(), api_key.encode())
+        ):
+            raise HTTPException(
+                401, "Service key required", headers={"WWW-Authenticate": "APIKey"}
+            )
+
+    router = APIRouter(
+        prefix="/v2",
+        dependencies=[Depends(authenticate)],
+        responses={
+            401: _error("The configured service key is missing or invalid"),
+            409: _error("Conflicting write or changed evidence"),
+            503: _error("A required dependency is unavailable"),
+        },
+    )
+
+    async def unavailable(_request: Request, _exc: Exception):
+        return JSONResponse(status_code=503, content={"detail": "Service unavailable"})
+
+    for exc_type in (Neo4jError, DriverError, TimeoutError, ScopePredicateError):
+        app.add_exception_handler(exc_type, unavailable)
+
+    @app.exception_handler(ValueError)
+    async def invalid_input(_request: Request, _exc: ValueError):
+        # Match FastAPI's validation error schema without echoing model input.
+        error = {
+            "loc": ["body"],
+            "msg": "Invalid input or token limit exceeded",
+            "type": "value_error",
+        }
+        return JSONResponse(status_code=422, content={"detail": [error]})
+
+    @app.exception_handler(RuntimeError)
+    async def runtime_error(request: Request, exc: RuntimeError):
+        if isinstance(exc, (jobs.JobBusy, jobs.LeaseLost)):
+            return JSONResponse(
+                status_code=409, content={"detail": "Document write conflict"}
+            )
+        if str(exc).startswith("conflict:"):
+            return JSONResponse(status_code=409, content={"detail": "Evidence changed"})
+        return await unavailable(request, exc)
+
+    @router.post("/documents", responses={403: _error("Rejected by admission policy")})
+    async def ingest_document(
+        body: DocumentIngestBody,
+    ) -> contracts.ProcessedDocument | contracts.ParkedDocument:
+        """Index text in a workspace. A parked document was not published."""
         try:
             return await rt.ingest_text(
                 body.text,
@@ -94,99 +155,134 @@ def create_app(
         except AdmissionRejected as exc:
             raise HTTPException(403, str(exc)) from exc
 
-    @app.delete("/v2/documents/{doc_id}")
-    async def delete_document(doc_id: str, folder: str | None = None) -> dict[str, Any]:
-        removals = await rt.delete_documents([doc_id], folder=folder)
+    @router.delete(
+        "/documents/{doc_id}",
+        responses={404: _error("No such document in this folder")},
+    )
+    async def delete_document(
+        request: Request,
+        doc_id: contracts.DocumentId,
+        folder: contracts.Folder | None = None,
+    ) -> contracts.RemovalBody:
+        """Remove one membership. Encode spaces in the ID as %20. Purge on the last membership."""
+        # Reject ambiguous paths before a deletion. Some ASGI adapters decode
+        # twice, turning a literal "%20" in one ID into a space in another.
+        raw_path = request.scope.get("raw_path")
+        if raw_path is not None:
+            segment = raw_path.rsplit(b"/", 1)[-1]
+            if unquote_to_bytes(segment) != doc_id.encode("utf-8"):
+                raise HTTPException(
+                    422,
+                    detail=[
+                        {
+                            "loc": ["path", "doc_id"],
+                            "msg": "Ambiguous document ID encoding",
+                            "type": "value_error",
+                        }
+                    ],
+                )
+        hooks_status = "ok"
+        try:
+            removals = await rt.delete_documents([doc_id], folder=folder)
+        except PostCommitError as exc:
+            removals, hooks_status = exc.removals, "failed"
         if doc_id not in removals:
-            raise HTTPException(404, f"Document {doc_id} not found")
+            raise HTTPException(404, "Document not found in folder")
         rem = removals[doc_id]
-        return {
-            "document_id": doc_id,
-            "physically_deleted": rem.physical,
-            "remaining_folders": rem.remaining,
-        }
-
-    @app.post("/v2/retrieve")
-    async def retrieve(body: RetrieveBody) -> dict[str, Any]:
-        filters = RetrievalFilters(
-            doc_any=frozenset(body.scope.docs),
-            tag_all=frozenset(t.lower() for t in body.scope.tags),
+        return contracts.RemovalBody(
+            document_id=doc_id,
+            physically_deleted=rem.physical,
+            remaining_folders=rem.remaining,
+            hooks_status=hooks_status,
         )
-        res = await rt.retrieve(
+
+    @router.post("/retrieve")
+    async def retrieve(body: RetrieveBody) -> contracts.RetrieveResult:
+        """Return passages, sources and generations. This calls the embedder only."""
+        return await rt.retrieve(
             body.query,
             folder=body.folder,
             strategy=body.strategy,
-            top_k=_BUDGETS[body.budget],
-            filters=None if filters.is_empty else filters,
+            top_k=contracts.BUDGETS[body.budget],
+            filters=body.scope.filters(),
         )
-        return {
-            "passages": res["passages"],
-            "sources": res["sources"],
-            "meta": res["meta"],
-        }
 
-    @app.post("/v2/answer")
+    event = _ndjson_schema()
+    definitions = event.pop("$defs")
+    stream_content = {
+        "application/x-ndjson": {
+            "schema": {
+                "type": "string",
+                "description": "One JSON event per line. A conflict yields only done with status query_failed.",
+            },
+            "x-ndjson-event": event,
+        }
+    }
+
+    @router.post(
+        "/answer",
+        response_model=contracts.AnswerResult,
+        responses={
+            200: {
+                "description": "JSON answer or buffered NDJSON ending with done",
+                "content": stream_content,
+            },
+        },
+    )
     async def answer(body: AnswerBody):
-        filters = RetrievalFilters(
-            doc_any=frozenset(body.scope.docs),
-            tag_all=frozenset(t.lower() for t in body.scope.tags),
-        )
+        """Check attribution and numeric literals. A citation cannot establish meaning."""
         try:
-            res = await rt.answer(
+            result = await rt.answer(
                 body.query,
                 folder=body.folder,
                 strategy=body.strategy,
-                top_k=_BUDGETS[body.budget],
-                filters=None if filters.is_empty else filters,
+                top_k=contracts.BUDGETS[body.budget],
+                filters=body.scope.filters(),
                 stream=body.stream,
             )
         except RuntimeError as exc:
-            if str(exc).startswith("conflict:"):
-                if body.stream:
+            if body.stream and str(exc).startswith("conflict:"):
+                line = contracts.ConflictDone().model_dump_json() + "\n"
+                return StreamingResponse(
+                    iter([line]), media_type="application/x-ndjson"
+                )
+            raise
 
-                    async def _conflict_stream():
-                        yield json.dumps(
-                            {
-                                "type": "done",
-                                "status": "query_failed",
-                                "sources": [],
-                            },
-                            ensure_ascii=False,
-                        ) + "\n"
+        if not body.stream:
+            return result
+        done = contracts.Done(
+            type="done",
+            status=result["status"],
+            sources=result["sources"],
+            meta=result["meta"],
+        )
+        deltas = (
+            [contracts.Delta.model_validate(d) for d in result["deltas"]]
+            if done.status == "grounded"
+            else []
+        )
 
-                    return StreamingResponse(
-                        _conflict_stream(), media_type="application/x-ndjson"
-                    )
-                raise HTTPException(409, str(exc)) from exc
-            raise HTTPException(503, "Answer unavailable") from exc
+        async def events():
+            for delta in deltas:
+                yield delta.model_dump_json() + "\n"
+            yield done.model_dump_json() + "\n"
 
-        if body.stream:
+        return StreamingResponse(events(), media_type="application/x-ndjson")
 
-            async def _strict_stream():
-                # Strict buffering: deltas are emitted ONLY after all lines and
-                # final revocation validation succeeded.
-                if res["status"] == "grounded":
-                    for ev in res["deltas"]:
-                        yield json.dumps(ev, ensure_ascii=False) + "\n"
-                yield json.dumps(
-                    {
-                        "type": "done",
-                        "status": res["status"],
-                        "sources": res["sources"],
-                        "meta": res["meta"],
-                    },
-                    ensure_ascii=False,
-                ) + "\n"
+    app.include_router(router)
+    generate = app.openapi
 
-            return StreamingResponse(
-                _strict_stream(), media_type="application/x-ndjson"
-            )
+    def openapi():
+        schema = generate()
+        schema["components"]["schemas"].update(definitions)
+        if api_key is None:
+            for path, methods in schema["paths"].items():
+                if path.startswith("/v2/"):
+                    for operation in methods.values():
+                        choices = operation["security"]
+                        if {} not in choices:
+                            choices.append({})
+        return schema
 
-        return {
-            "status": res["status"],
-            "answer": res["answer"],
-            "sources": res["sources"],
-            "meta": res["meta"],
-        }
-
+    app.openapi = openapi
     return app

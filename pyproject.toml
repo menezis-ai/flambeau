@@ -1,10 +1,10 @@
 [build-system]
-requires = ["setuptools>=68.0", "wheel"]
+requires = ["setuptools>=77.0.3", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "flambeau"
-version = "1.0.1"
+version = "1.1.0"
 description = "Document-owned graph and hybrid retrieval engine on Memgraph"
 readme = "README.md"
 license = "Apache-2.0"
@@ -47,13 +47,14 @@ dependencies = [
 
 [project.urls]
 Homepage = "https://flambeau.dev"
-Documentation = "https://flambeau.dev"
+Documentation = "https://flambeau.dev/docs"
 Repository = "https://github.com/menezis-ai/flambeau"
 Issues = "https://github.com/menezis-ai/flambeau/issues"
 
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",
+    "jsonschema>=4.22",
     "pytest-asyncio>=0.24",
     "pytest-cov>=5.0",
     "ruff>=0.8",

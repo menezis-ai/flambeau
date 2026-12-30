@@ -1,0 +1,5 @@
+include AGENTS.md CHANGELOG.md CONTRIBUTING.md SECURITY.md llms.txt
+recursive-include docs *.md *.json
+recursive-include examples *.py
+recursive-include scripts *.py
+prune audit

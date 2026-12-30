@@ -1,0 +1,23 @@
+[package]
+name = "flambeau"
+version = "0.0.1"
+edition = "2021"
+rust-version = "1.75"
+license = "Apache-2.0"
+authors = ["Menezis AI"]
+description = "Document-owned graph and hybrid retrieval primitives for Flambeau (Tantivy query compiler and diacritic folding)"
+homepage = "https://flambeau.dev"
+repository = "https://github.com/menezis-ai/flambeau"
+documentation = "https://docs.rs/flambeau"
+readme = "README.md"
+keywords = ["rag", "graphrag", "tantivy", "memgraph", "hybrid-search"]
+categories = ["text-processing", "database"]
+include = [
+    "Cargo.toml",
+    "LICENSE",
+    "NOTICE",
+    "README.md",
+    "src/**/*",
+]
+
+[dependencies]

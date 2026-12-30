@@ -16,10 +16,13 @@ from flambeau import (
     RetrievalFilters,
     ScopePredicateError,
 )
+from flambeau import cli
 from flambeau import config as cfg_mod
 from flambeau import identity as ident_mod
 from flambeau import types as types_mod
+from flambeau.ingest.parse import parse_document
 from flambeau.schema import identity as schema_ident
+from flambeau.schema import runner
 from flambeau.spi import (
     ENTRY_POINT_GROUP,
     assert_outside_bolt_tx,
@@ -176,10 +179,18 @@ async def test_plugin_registry_registers_all_seven_protocols_and_guards():
     assert any(i.name == "extra_note" for i in idents)
 
 
-def test_plugin_registry_discover_loads_entry_points():
+@pytest.mark.asyncio
+async def test_plugin_registry_discover_loads_entry_points():
+    calls = []
+
     class _Sink:
         async def record(self, kind, payload):
-            return None
+            calls.append((self, kind, payload))
+
+        def __call__(self):
+            pytest.fail("A callable plugin instance must not be used as a factory")
+
+    instance = _Sink()
 
     @dataclass
     class _FakeEP:
@@ -191,11 +202,92 @@ def test_plugin_registry_discover_loads_entry_points():
     class _FakeEPs:
         def select(self, *, group):
             assert group == ENTRY_POINT_GROUP
-            return [_FakeEP(_Sink), _FakeEP(_Sink())]
+            return [_FakeEP(_Sink), _FakeEP(instance), _FakeEP(lambda: _Sink())]
 
     with patch("importlib.metadata.entry_points", return_value=_FakeEPs()):
         reg = PluginRegistry.discover()
-    assert len(reg.activity_sinks) == 2
+    await reg.emit_activity("document-ingested", {"n": 7})
+    assert len(reg.activity_sinks) == 3 and reg.activity_sinks[1] is instance
+    assert calls == [
+        (sink, "document-ingested", {"n": 7}) for sink in reg.activity_sinks
+    ]
+    with pytest.raises(TypeError, match="instance"):
+        reg.register(_Sink)
+
+
+def test_scope_plugins_cannot_rebind_or_read_another_plugins_parameters():
+    class _Scope:
+        async def prepare_scope(self, folder, scope, runtime):
+            pass
+
+        def doc_predicates(self, folder, scope, params):
+            assert params == {}
+            params["key"] = folder
+            return ["d.id = $key"]
+
+    class _Borrow(_Scope):
+        def doc_predicates(self, folder, scope, params):
+            return ["d.id = $key"]
+
+    for plugins, bindings, reason in (
+        ([_Scope()], {"key": "original"}, "already in use"),
+        ([_Scope(), _Scope()], {}, "already in use"),
+        ([_Scope(), _Borrow()], {}, "missing param"),
+    ):
+        original = bindings.copy()
+        with pytest.raises(ScopePredicateError, match=reason):
+            PluginRegistry(scope_predicates=plugins).collect_scope_predicates(
+                "f", None, bindings
+            )
+        assert bindings == original
+
+
+@pytest.mark.asyncio
+async def test_parser_dispatch_and_error_propagation():
+    calls = []
+
+    class _Parser:
+        def supports(self, file_path, mime):
+            calls.append((file_path, mime))
+            return True
+
+        async def parse(self, source_path, context):
+            calls.append((source_path, context))
+            if context.get("broken"):
+                raise ValueError("Malformed input")
+            return {"content": "result"}, "result"
+
+    reg = PluginRegistry()
+    reg.register(_Parser())
+    parsed = await parse_document(
+        "sample.dat", mime="text/plain", context={"rev": 2}, plugins=reg
+    )
+    assert parsed == ({"content": "result"}, "result")
+    assert calls == [("sample.dat", "text/plain"), ("sample.dat", {"rev": 2})]
+    with pytest.raises(ValueError, match="Malformed"):
+        await parse_document("bad.dat", context={"broken": True}, plugins=reg)
+
+
+def test_cli_serve_discovery_is_opt_in():
+    with patch("uvicorn.run") as run:
+        assert cli.main(["serve"]) == 0
+        assert run.call_args.args == ("flambeau.server:create_app",)
+        assert run.call_args.kwargs["factory"] is True
+        assert cli.main(["serve", "--discover-plugins"]) == 0
+        assert run.call_args.args == ("flambeau.cli:create_discovered_app",)
+        assert run.call_args.kwargs["factory"] is True
+
+
+def test_extension_version_cannot_skip_a_future_core_step(monkeypatch):
+    async def apply(ctx):
+        return {}
+
+    next_core = runner.Migration(10, "new-core", apply)
+    monkeypatch.setattr(runner, "CORE_MIGRATIONS", (*runner.CORE_MIGRATIONS, next_core))
+    legacy = runner.SchemaState(12, 11, applied=("example.notes.v12",))
+    assert runner._migration_plan(legacy, None) == [next_core]
+    with pytest.raises(runner.SchemaOutOfDate, match="no pending step"):
+        runner._migration_plan(runner.SchemaState(12, 11, in_progress=True), None)
 
 
 def test_config_resolvers_and_context_vars(monkeypatch):
@@ -276,6 +368,7 @@ def test_config_resolvers_and_context_vars(monkeypatch):
     rf = RetrievalFilters(doc_any=frozenset({"d1"}), min_score=0.5)
     assert rf.has_doc and not rf.has_tag and not rf.has_property and not rf.is_empty
     assert RetrievalFilters().is_empty
+    assert not RetrievalFilters(property_doc_ids=frozenset()).is_empty
     with cfg_mod.retrieval_filters_context(rf):
         assert cfg_mod.get_active_retrieval_filters() == rf
     assert cfg_mod.get_active_retrieval_filters() is None

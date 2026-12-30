@@ -812,6 +812,22 @@ async def acquire_write_slot():
         _record_storage_metric(outcome)
 
 
+_runtime_owners = 0
+
+
+@asynccontextmanager
+async def runtime_owner():
+    """Share the process pools across initialized runtimes on one event loop."""
+    global _runtime_owners
+    _runtime_owners += 1
+    try:
+        yield
+    finally:
+        _runtime_owners -= 1
+        if not _runtime_owners:
+            await close_driver()
+
+
 async def close_driver():
     """Close write and read drivers. Call on application shutdown.
 

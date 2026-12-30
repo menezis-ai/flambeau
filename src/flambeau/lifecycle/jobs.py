@@ -12,7 +12,9 @@ Never renew a dead lease, including one that has not yet been claimed again.
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from uuid import uuid4
@@ -22,6 +24,9 @@ from ..config import validate_identifier
 from ..db.retry import is_unique_violation, with_conflict_retry
 from ..schema.runner import CURRENT_VERSION
 from ..schema.identity import IDENTITY_REVISION
+
+logger = logging.getLogger(__name__)
+_INLINE_HISTORY = 50
 
 
 class JobBusy(RuntimeError):
@@ -133,13 +138,38 @@ async def guard_workspace_tx(tx, workspace):
         raise JobBusy(ws)
 
 
-async def _submit(workspace, doc_id, owner, kind, payload, ttl, job_id):
+async def _submit(
+    workspace, doc_id, owner, kind, payload, ttl, job_id, *, inline=False
+):
     ws = validate_identifier(workspace, "workspace")
     if kind not in {"ingest", "promote"} or not doc_id:
         raise ValueError("Expected an ingestion or promotion for a document")
     job_id = job_id or uuid4().hex
 
     async def write(tx):
+        if inline:
+            # Inline work has no durable text payload. After a crash only a
+            # fresh request can restart it, never a queue worker.
+            await _cancel_tx(
+                tx,
+                ws,
+                f"MATCH (j:`IngestionJob_{ws}` {{doc_id:$doc, inline:true}}) "
+                "WHERE j.state='leased' AND j.lease_expires_at<=timestamp() ",
+                failed=False,
+                doc=doc_id,
+            )
+            # Leave room for this attempt in the per-document history.
+            # Queue jobs with durable checkpoints have a separate lifecycle.
+            await (
+                await tx.run(
+                    f"MATCH (old:`IngestionJob_{ws}` {{doc_id:$doc, inline:true}}) "
+                    "WHERE old.finished_at IS NOT NULL "
+                    "WITH old ORDER BY old.finished_at DESC, old.id DESC SKIP $keep "
+                    "DELETE old",
+                    doc=doc_id,
+                    keep=_INLINE_HISTORY - 1,
+                )
+            ).consume()
         row = await _one(
             tx,
             _admission_guard(ws)
@@ -151,7 +181,8 @@ async def _submit(workspace, doc_id, owner, kind, payload, ttl, job_id):
             f"CREATE (j:`IngestionJob_{ws}` {{id:$job,doc_id:$doc,kind:$kind,state:$state,"
             "stage:$stage,payload_json:$payload,payload_version:1,owner:$owner,fence:l.fence,cancel_requested:false,"
             "attempt:$attempt,admission_epoch:v.__admission_epoch,created_at:timestamp(),updated_at:timestamp(),"
-            "lease_expires_at:timestamp()+$ttl,bound:d IS NOT NULL}) "
+            "lease_expires_at:timestamp()+$ttl,bound:d IS NOT NULL,inline:$inline,"
+            "source_gen:coalesce(d.__native_generation,''),source_epoch:coalesce(d.__membership_epoch,0)}) "
             "FOREACH (_ IN CASE WHEN d IS NOT NULL THEN [1] ELSE [] END | SET d.__ingestion_job=j.id) "
             "RETURN properties(j) AS job",
             doc=doc_id,
@@ -163,6 +194,7 @@ async def _submit(workspace, doc_id, owner, kind, payload, ttl, job_id):
             stage="parsing" if owner and kind == "ingest" else "queued",
             payload=_payload(payload if payload is not None else {}),
             state="leased" if owner else "queued",
+            inline=inline,
         )
         if not row:
             raise JobBusy(doc_id)
@@ -203,14 +235,16 @@ async def claim(workspace, *, owner, ttl=60) -> Lease | None:
         await _cancel_tx(
             tx,
             ws,
-            f"MATCH (j:`IngestionJob_{ws}`) WHERE j.state='leased' AND j.cancel_requested "
+            f"MATCH (j:`IngestionJob_{ws}`) WHERE j.state='leased' "
+            "AND (j.cancel_requested OR coalesce(j.inline,false)) "
             "AND j.lease_expires_at<=timestamp() ",
             failed=True,
         )
         row = await _one(
             tx,
             f"MATCH (j:`IngestionJob_{ws}`) WHERE j.state='queued' OR "
-            "(j.state='leased' AND NOT j.cancel_requested AND j.lease_expires_at<=timestamp()) "
+            "(j.state='leased' AND NOT coalesce(j.inline,false) AND NOT j.cancel_requested "
+            "AND j.lease_expires_at<=timestamp()) "
             f"MATCH (l:`DocumentLock_{ws}` {{id:j.doc_id}}) "
             "WHERE l.job_id=j.id AND l.fence=j.fence "
             f"OPTIONAL MATCH (d:`DocStatus_{ws}` {{id:j.doc_id}}) "
@@ -230,7 +264,15 @@ async def claim(workspace, *, owner, ttl=60) -> Lease | None:
 
 
 async def _guarded(
-    tx, lease, *, require_doc=True, allow_cancel=False, bind=False, changes="", **params
+    tx,
+    lease,
+    *,
+    require_doc=True,
+    allow_cancel=False,
+    bind=False,
+    check_source=False,
+    changes="",
+    **params,
 ):
     ws = validate_identifier(lease.workspace, "workspace")
     row = await _one(
@@ -243,6 +285,9 @@ async def _guarded(
         "WITH j,l,d WHERE d.__delete_claim IS NULL AND (NOT $required OR d IS NOT NULL) "
         "AND (NOT j.bound OR d.__ingestion_job=j.id) "
         "AND (j.bound OR NOT $required OR ($bind AND d.__ingestion_job IS NULL)) "
+        "AND (NOT $check_source OR (j.bound=(d IS NOT NULL) "
+        "AND j.source_gen=coalesce(d.__native_generation,'') "
+        "AND j.source_epoch=coalesce(d.__membership_epoch,0))) "
         "SET j.updated_at=timestamp(),l.updated_at=timestamp() "
         "FOREACH (_ IN CASE WHEN $required OR j.bound THEN [1] ELSE [] END | "
         "SET d.__ingestion_job=j.id,j.bound=true) " + changes + " RETURN j.id AS id",
@@ -252,6 +297,7 @@ async def _guarded(
         fence=lease.fence,
         required=require_doc,
         bind=bind,
+        check_source=check_source,
         allow_cancel=allow_cancel,
         **params,
     )
@@ -293,14 +339,14 @@ async def checkpoint(lease, stage, *, payload=None, ttl=60):
     )
 
 
-async def heartbeat(lease, *, ttl=60):
+async def heartbeat(lease, *, ttl=60, allow_cancel=True):
     await _write(
         "heartbeat",
         lambda tx: _guarded(
             tx,
             lease,
             require_doc=False,
-            allow_cancel=True,
+            allow_cancel=allow_cancel,
             changes="SET j.lease_expires_at=timestamp()+$ttl",
             ttl=_ttl(ttl),
         ),
@@ -341,6 +387,61 @@ _FAIL_INGEST = (
 async def publish_tx(tx, lease):
     """Fence and complete atomically with the caller's final publication."""
     await _guarded(tx, lease, changes=_RELEASE, terminal="succeeded", error=None)
+
+
+async def publish_inline(workspace, doc_id, prepare, publish, *, ttl=60):
+    """Reserve a document, prepare outside Bolt, then atomically replace it.
+
+    Only the winning request performs provider work. Its in-memory preparation
+    can be reused on a write conflict. The lease and source checks run again
+    in each attempt, so a deletion or a changed membership wins over stale work.
+    """
+    lease = await _submit(
+        workspace, doc_id, uuid4().hex, "ingest", {}, ttl, None, inline=True
+    )
+    try:
+        work = asyncio.create_task(prepare())
+        try:
+            while not work.done():
+                done, _ = await asyncio.wait({work}, timeout=ttl / 3)
+                if not done:
+                    await heartbeat(lease, ttl=ttl, allow_cancel=False)
+            prepared = work.result()
+        finally:
+            work.cancel()
+            await asyncio.gather(work, return_exceptions=True)
+
+        async def commit(tx):
+            await _guarded(tx, lease, require_doc=False, check_source=True)
+            result = await publish(tx, prepared)
+            await _guarded(
+                tx, lease, bind=True, changes=_RELEASE, terminal="succeeded", error=None
+            )
+            return result
+
+        return await _write("native_ingest", commit)
+    except BaseException as exc:
+        # Never store provider responses, document text or credentials in a job.
+        failure = type(exc).__name__
+        cancelled = isinstance(exc, (asyncio.CancelledError, JobCancelled))
+        try:
+            await _write(
+                "fail",
+                lambda tx: _guarded(
+                    tx,
+                    lease,
+                    require_doc=False,
+                    allow_cancel=True,
+                    changes=_RELEASE,
+                    terminal="cancelled" if cancelled else "failed",
+                    error=failure,
+                ),
+            )
+        except LeaseLost:
+            pass  # The job was revoked or taken over. Its new owner holds the fence.
+        except Exception:
+            logger.exception("Could not release ingestion lease %s", lease.job_id)
+        raise
 
 
 async def complete(lease):

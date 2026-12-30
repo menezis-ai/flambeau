@@ -5,8 +5,14 @@ from __future__ import annotations
 
 import json
 from typing import Any, Iterator
+from urllib.parse import quote
 
 import httpx
+from pydantic import TypeAdapter
+
+from .contracts import DocumentId
+
+_DOCUMENT_ID = TypeAdapter(DocumentId)
 
 
 class FlambeauClient:
@@ -19,11 +25,10 @@ class FlambeauClient:
         api_key: str | None = None,
         timeout: float = 60.0,
     ) -> None:
+        self._headers = {"X-API-Key": api_key} if api_key else {}
         if isinstance(base_url_or_client, str):
-            headers = {"X-API-Key": api_key} if api_key else {}
             self._client = httpx.Client(
                 base_url=base_url_or_client.rstrip("/"),
-                headers=headers,
                 timeout=timeout,
             )
             self._owns = True
@@ -42,7 +47,26 @@ class FlambeauClient:
         self.close()
 
     def health(self) -> dict[str, Any]:
-        r = self._client.get("/health")
+        r = self._client.get("/health", headers=self._headers)
+        r.raise_for_status()
+        return r.json()
+
+    def ready(self) -> dict[str, Any]:
+        """Check storage and local provider configuration."""
+        r = self._client.get("/ready", headers=self._headers)
+        r.raise_for_status()
+        return r.json()
+
+    def delete_document(
+        self, document_id: str, *, folder: str | None = None
+    ) -> dict[str, Any]:
+        """Remove one membership. Supply the original ID, including any spaces."""
+        document_id = _DOCUMENT_ID.validate_python(document_id)
+        r = self._client.delete(
+            "/v2/documents/" + quote(document_id, safe=""),
+            params={"folder": folder} if folder is not None else {},
+            headers=self._headers,
+        )
         r.raise_for_status()
         return r.json()
 
@@ -54,17 +78,20 @@ class FlambeauClient:
         file_path: str = "document.md",
         folder: str | None = None,
         allocation: str = "deferred",
+        metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "text": text,
             "file_path": file_path,
             "allocation": allocation,
         }
+        if metadata is not None:
+            payload["metadata"] = metadata
         if document_id is not None:
             payload["document_id"] = document_id
         if folder is not None:
             payload["folder"] = folder
-        r = self._client.post("/v2/documents", json=payload)
+        r = self._client.post("/v2/documents", json=payload, headers=self._headers)
         r.raise_for_status()
         return r.json()
 
@@ -86,7 +113,7 @@ class FlambeauClient:
         }
         if folder is not None:
             payload["folder"] = folder
-        r = self._client.post("/v2/retrieve", json=payload)
+        r = self._client.post("/v2/retrieve", json=payload, headers=self._headers)
         r.raise_for_status()
         return r.json()
 
@@ -111,15 +138,24 @@ class FlambeauClient:
         if folder is not None:
             payload["folder"] = folder
         if not stream:
-            r = self._client.post("/v2/answer", json=payload)
+            r = self._client.post("/v2/answer", json=payload, headers=self._headers)
             r.raise_for_status()
             return r.json()
 
         def _iter() -> Iterator[dict[str, Any]]:
-            with self._client.stream("POST", "/v2/answer", json=payload) as r:
+            with self._client.stream(
+                "POST", "/v2/answer", json=payload, headers=self._headers
+            ) as r:
                 r.raise_for_status()
                 for line in r.iter_lines():
-                    if line:
-                        yield json.loads(line)
+                    if not line:
+                        continue
+                    event = json.loads(line)
+                    yield event
+                    if event["type"] == "done":
+                        return
+                raise httpx.RemoteProtocolError(
+                    "Incomplete answer stream: missing done event"
+                )
 
         return _iter()

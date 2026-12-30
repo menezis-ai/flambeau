@@ -19,6 +19,7 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
+import flambeau
 from flambeau import (
     AdmissionRejected,
     FlambeauClient,
@@ -265,15 +266,33 @@ async def test_unified_v9_tantivy_hnsw_fallback_and_graph_hops(monkeypatch):
         )
         assert exact_e and exact_r
 
-        # Force HNSW branch (threshold=1) and verify same entity rank!
-        monkeypatch.setattr(unified, "FACT_EXACT_THRESHOLD", 1)
+        # A smaller explicit cutoff exercises real HNSW with this tiny fixture.
+        # Neither branch can silently fall back to exact ranking.
+        exact = AsyncMock(wraps=unified._rank_facts_exact)
+        monkeypatch.setattr(unified, "_rank_facts_exact", exact)
+        query = [1.0, 0.0, 0.0, 0.0]
         hnsw_e = await unified.rank_facts_v9(
-            ws, docs_arg, "node", [1.0, 0.0, 0.0, 0.0], top_k=3, threshold=0.0
+            ws, docs_arg, "node", query, top_k=3, exact_threshold=1
         )
         hnsw_r = await unified.rank_facts_v9(
-            ws, docs_arg, "edge", [1.0, 0.0, 0.0, 0.0], top_k=3, threshold=0.0
+            ws, docs_arg, "edge", query, top_k=2, exact_threshold=1
         )
-        assert hnsw_e and hnsw_r
+        exact.assert_not_awaited()
+        assert [e["id"] for e in hnsw_e] == [e["id"] for e in exact_e]
+        assert [r["id"] for r in hnsw_r] == [r["id"] for r in exact_r]
+
+        # Test the inclusive default threshold using the published count that
+        # drives the planner. The index itself still contains five real facts.
+        for count, calls in ((15_000, 1), (15_001, 0), (25_000, 0)):
+            exact.reset_mock()
+            docs = [{**docs_arg[0], "facts": count}]
+            hits = await unified.rank_facts_v9(ws, docs, "node", query, top_k=1)
+            assert hits[0]["id"] == exact_e[0]["id"]
+            assert exact.await_count == calls
+        # An underfilled index result falls back to exact within its budget.
+        hits = await unified.rank_facts_v9(ws, docs, "node", query, top_k=4)
+        assert hits == exact_e
+        exact.assert_awaited_once()
 
         # Hydrate + incident_edges + neighbor_edges + node_degrees
         hyd_n = await unified.hydrate_v9(
@@ -297,9 +316,305 @@ async def test_unified_v9_tantivy_hnsw_fallback_and_graph_hops(monkeypatch):
             ws, "main_f", "KMS", [1.0, 0.0, 0.0, 0.0], top_k=4
         )
         assert dense_after == []
+
+        # Make both index searches return at most one hit for two eligible
+        # chunks, then verify both scoped scans actually recover the second.
+        await unified.upsert_chunks_v9(
+            ws,
+            {
+                "c3": {
+                    "doc_id": "d2",
+                    "gen": "g2",
+                    "order_idx": 1,
+                    "file_path": "de.md",
+                    "content": "Straße zweite",
+                    "tokens": 2,
+                    "embedding": [0.0, 0.8, 0.6, 0.0],
+                },
+            },
+        )
+        monkeypatch.setattr(unified, "compute_adaptive_overfetch", lambda *a, **k: 1)
+        dense, lexical, stats = await unified.fast_snapshot_search(
+            ws,
+            "tiny_f",
+            "strasse",
+            [0.0, 1.0, 0.0, 0.0],
+            top_k=2,
+            filters=rf,
+            min_score=rf.min_score,
+        )
+        assert stats["fallback_dense"] and stats["fallback_lexical"]
+        assert [r["id"] for r in dense] == ["c2", "c3"]
+        assert [r["id"] for r in lexical] == ["c2", "c3"]
     finally:
         await _wipe_workspace(ws)
         await _pool.close_driver()
+
+
+@pytest.fixture
+async def scoped_runtime(monkeypatch):
+    """Two active publications, with a stale chunk and a cross-owner fact."""
+    ws = f"scope_{uuid4().hex[:10]}"
+    monkeypatch.setenv("FLAMBEAU_VECTOR_INDEX_CAPACITY", "256")
+    monkeypatch.setenv("EMBEDDING_DIM", "4")
+    positive = [1.0, 0.0, 0.0, 0.0]
+    opposite = [-1.0, 0.0, 0.0, 0.0]
+
+    async def embed(texts):
+        return [positive for _ in texts]
+
+    rt = FlambeauRuntime(
+        FlambeauConfig(workspace=ws, default_folder=ws, embedding_dim=4),
+        embed=embed,
+        llm=AsyncMock(return_value="Alpha [1]."),
+    )
+    try:
+        await rt.initialize()
+        async with _pool.get_session() as session:
+            await (
+                await session.run(
+                    f"MERGE (f:`Folder_{ws}` {{id:$ws}}) "
+                    f"CREATE (a:`DocStatus_{ws}` {{id:'A', file_path:'a.md', status:'processed', __native_generation:'ga'}}) "
+                    f"CREATE (b:`DocStatus_{ws}` {{id:'B', file_path:'b.md', status:'processed', __native_generation:'gb'}}) "
+                    f"CREATE (t:`FolderTag_{ws}` {{id:'Blue'}}) "
+                    "CREATE (a)-[:MEMBER_OF]->(f), (b)-[:MEMBER_OF]->(f), (a)-[:TAGGED_WITH]->(t)",
+                    ws=ws,
+                )
+            ).consume()
+
+        def chunk(doc, gen, text, vec):
+            return {
+                "doc_id": doc,
+                "gen": gen,
+                "content": text,
+                "file_path": doc.lower() + ".md",
+                "embedding": vec,
+            }
+
+        await unified.upsert_chunks_v9(
+            ws,
+            {
+                "first": chunk("A", "ga", "Alpha AX-50", positive),
+                "second": chunk("A", "ga", "Beta", [0.8, 0.6, 0.0, 0.0]),
+                "link": chunk("A", "ga", "HSM connects to Vault", [0.0, 1.0, 0.0, 0.0]),
+                "old": chunk("A", "removed", "Stale", positive),
+                "other": chunk("B", "gb", "Secret BY-41", positive),
+            },
+        )
+
+        def edge(src, tgt, cid, vec):
+            return {
+                "src": src,
+                "tgt": tgt,
+                "rank_id": source_graph_index._relation_id((src, tgt)),
+                "source_id": cid,
+                "embedding": vec,
+            }
+
+        # A separately published facts_gen is valid on older workspaces.
+        # Only the second hop reaches the novel passage, by way of a
+        # relation excluded from the direct vector ranking.
+        await unified.write_facts_v9(
+            ws,
+            "A",
+            "fa",
+            entities=[
+                {"name": "KMS", "source_id": cid, "embedding": positive}
+                for cid in ("first", "old", "other")
+            ],
+            relations=[
+                edge("HSM", "KMS", "first", positive),
+                edge("HSM", "Vault", "link", opposite),
+            ],
+        )
+        await unified.write_facts_v9(
+            ws,
+            "B",
+            "gb",
+            entities=[{"name": "Other", "source_id": "other", "embedding": positive}],
+            relations=[],
+        )
+        yield rt
+    finally:
+        await rt.close()
+        await _wipe_workspace(ws)
+        await _pool.close_driver()
+
+
+class _ScopeGate:
+    def __init__(self, revoke_on=None):
+        self.calls = 0
+        self.revoke_on = revoke_on
+
+    async def prepare_scope(self, folder, scope, runtime):
+        self.folder = folder
+        self.calls += 1
+        self.allowed = [] if self.calls == self.revoke_on else ["A"]
+
+    def doc_predicates(self, folder, scope, params):
+        assert self.folder == folder
+        params["allowed"] = self.allowed
+        return ["d.id IN $allowed"]
+
+
+@pytest.mark.asyncio
+async def test_every_strategy_enforces_scope_and_chunk_ownership(scoped_runtime):
+    rt = scoped_runtime
+    query = "Compare AX-50 and BY-41"
+    for selectors in (
+        RetrievalFilters(doc_any=frozenset({"A"})),
+        RetrievalFilters(doc_any=frozenset({"a.md"})),
+        RetrievalFilters(tag_all=frozenset({"BLUE"})),
+        RetrievalFilters(
+            properties=({"org": ("x",)},), property_doc_ids=frozenset({"A"})
+        ),
+        None,
+    ):
+        if selectors is None:
+            rt.plugins.register(_ScopeGate())
+        for strategy in ("fast", "deep", "auto"):
+            result = await rt.retrieve(query, strategy=strategy, filters=selectors)
+            assert result["meta"]["strategy_used"] == (
+                "fast" if strategy == "fast" else "deep"
+            )
+            assert result["meta"]["escalated"] == (strategy == "auto")
+            assert result["stats"]["folder_chunks"] == 3
+            assert result["doc_generations"] == {"A": "ga"}
+            assert {s["chunk_id"] for s in result["sources"]} == {
+                "first",
+                "second",
+                "link",
+            }
+            assert {s["generation"] for s in result["sources"]} == {"ga"}
+            assert {p["text"] for p in result["passages"]} == {
+                "Alpha AX-50",
+                "Beta",
+                "HSM connects to Vault",
+            }
+    for strategy in ("fast", "deep", "auto"):
+        result = await rt.retrieve(
+            query, strategy=strategy, filters=RetrievalFilters(doc_any=frozenset({"B"}))
+        )
+        assert not result["passages"] and not result["sources"]
+        assert result["meta"]["strategy_used"] == "fast"
+        assert not result["meta"]["escalated"]
+    answer = await rt.answer(
+        query, strategy="deep", filters=RetrievalFilters(tag_all=frozenset({"blue"}))
+    )
+    assert answer["status"] == "grounded"
+    assert answer["sources"][0]["document_id"] == "A"
+
+
+@pytest.mark.asyncio
+async def test_deep_follows_relations_and_reports_actual_work(
+    scoped_runtime, monkeypatch
+):
+    rt = scoped_runtime
+    scope = RetrievalFilters(doc_any=frozenset({"A"}))
+    query = "Compare AX-50 and BY-41"
+    monkeypatch.setenv("FLAMBEAU_GRAPH_MAX_HOPS", "2")
+    probe = AsyncMock(wraps=unified.graph_snapshot_search)
+    monkeypatch.setattr(unified, "graph_snapshot_search", probe)
+    fast = await rt.retrieve("AX-50", strategy="auto", filters=scope, top_k=2)
+    empty = await rt.retrieve(query, strategy="deep", folder="absent")
+    assert empty["meta"]["strategy_used"] == "fast"
+    assert [s["chunk_id"] for s in fast["sources"]] == ["first", "second"]
+    probe.assert_not_awaited()
+
+    deep = await rt.retrieve(query, strategy="deep", filters=scope, top_k=2)
+    assert [s["chunk_id"] for s in deep["sources"]] == ["first", "link"]
+    assert deep["meta"]["graph"] == {
+        "entity_keys": 1,
+        "relation_keys": 1,
+        "facts_hydrated": 5,
+        "hops": 2,
+        "passages_added": 1,
+        "limited": False,
+    }
+    strict = RetrievalFilters(doc_any=scope.doc_any, min_score=0.9)
+    high_score = await rt.retrieve(query, strategy="deep", filters=strict)
+    assert [s["chunk_id"] for s in high_score["sources"]] == ["first"]
+    monkeypatch.setenv("FLAMBEAU_GRAPH_MAX_HOPS", "1")
+    shallow = await rt.retrieve(query, strategy="deep", filters=scope, top_k=2)
+    assert shallow["meta"]["graph"]["hops"] == 1
+    assert shallow["meta"]["graph"]["passages_added"] == 0
+    assert shallow["sources"] == fast["sources"]
+
+    async with _pool.get_session() as session:
+        await (
+            await session.run(
+                f"MATCH (d:`DocStatus_{rt.workspace}` {{id:'A'}}) SET d.__graph_deferred = true"
+            )
+        ).consume()
+    deferred = await rt.retrieve(query, filters=scope, strategy="deep")
+    assert deferred["meta"]["strategy_used"] == "fast"
+    assert not any(deferred["meta"]["graph"].values())
+
+
+@pytest.mark.asyncio
+async def test_deep_falls_back_instead_of_sampling_excess_documents(
+    scoped_runtime, monkeypatch
+):
+    rt = scoped_runtime
+    ws = rt.workspace
+    monkeypatch.setenv("FLAMBEAU_GRAPH_MAX_FACTS_PER_READ", "100")
+    async with _pool.get_session() as session:
+        await (
+            await session.run(
+                f"MATCH (f:`Folder_{ws}` {{id:$ws}}) WITH f UNWIND range(1,100) AS i "
+                f"CREATE (:`DocStatus_{ws}` {{id:toString(i), status:'processed', facts_gen:'v', facts_count:1}})-[:MEMBER_OF]->(f)",
+                ws=ws,
+            )
+        ).consume()
+    result = await rt.retrieve("Compare AX-50 and BY-41", strategy="auto")
+    assert result["meta"]["strategy_used"] == "fast"
+    assert result["meta"]["graph"]["limited"]
+    assert not result["meta"]["escalated"]
+    assert result["sources"]
+
+
+@pytest.mark.asyncio
+async def test_scope_revocation_before_retrieval_or_answer_emission(
+    scoped_runtime, monkeypatch
+):
+    rt = scoped_runtime
+    gate = _ScopeGate(revoke_on=2)
+    rt.plugins.register(gate)
+    for strategy in ("fast", "auto", "deep"):
+        gate.calls = 0
+        with pytest.raises(
+            RuntimeError, match="conflict: evidence changed during retrieval"
+        ):
+            await rt.retrieve("Alpha", strategy=strategy)
+    gate.calls, gate.revoke_on = 0, 3
+    with pytest.raises(
+        RuntimeError, match="conflict: evidence changed before dispatch"
+    ):
+        await rt.answer("Alpha", strategy="fast")
+    rt._llm_fn.assert_not_awaited()
+    gate.calls, gate.revoke_on = 0, 4
+    with pytest.raises(
+        RuntimeError, match="conflict: evidence revoked before emission"
+    ):
+        await rt.answer("Alpha", strategy="fast")
+
+    graph_search = unified.graph_snapshot_search
+
+    async def republish(*args, **kwargs):
+        evidence = await graph_search(*args, **kwargs)
+        async with _pool.get_session() as session:
+            await (
+                await session.run(
+                    f"MATCH (d:`DocStatus_{rt.workspace}` {{id:'A'}}) SET d.__native_generation = 'new'"
+                )
+            ).consume()
+        return evidence
+
+    monkeypatch.setattr(unified, "graph_snapshot_search", republish)
+    with pytest.raises(
+        RuntimeError, match="conflict: evidence changed during retrieval"
+    ):
+        await rt.retrieve("Alpha", strategy="deep")
 
 
 # ── 2. MemgraphKVStorage + SourceGraphIndex + LazySourceGraph live Memgraph ──
@@ -667,9 +982,7 @@ def test_http_v2_admission_multi_folder_deletion_and_conflict_streaming(monkeypa
         with TestClient(app) as tc:
             tc.portal.call(rt.initialize)
             with FlambeauClient(tc) as sdk:
-                from flambeau import __version__
-
-                assert sdk.health()["version"] == __version__
+                assert sdk.health()["version"] == flambeau.__version__
 
                 # AdmissionRejected -> 403
                 r403 = tc.post(

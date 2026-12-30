@@ -9,7 +9,6 @@ import re
 from typing import Any
 
 from ..config import validate_identifier
-from ..db import pool as _pool
 from ..storage import unified
 from . import runner
 
@@ -76,21 +75,27 @@ async def _plan(ctx: runner.MigrationContext) -> dict[str, Any]:
             f"MATCH (d:`DocStatus_{ws}`) WHERE d.id > $after AND d.status = 'processed' "
             "WITH d ORDER BY d.id LIMIT 128 "
             f"OPTIONAL MATCH (c:`{clabel}` {{doc_id: d.id}}) "
-            "WITH d, count(c) AS chunk_n "
+            "WHERE c.gen = coalesce(d.__native_generation, 'legacy-v8') "
+            "WITH d, collect(c.id) AS chunk_ids "
             f"OPTIONAL MATCH (e:`{elabel}` {{doc_id: d.id, gen: d.facts_gen}}) "
-            "WITH d, chunk_n, count(e) AS ent_n "
+            "WITH d, chunk_ids, count(e) AS ent_n "
             f"OPTIONAL MATCH (r:`{rlabel}` {{doc_id: d.id, gen: d.facts_gen}}) "
             "RETURN d.id AS id, d.chunks_list AS chunks, d.__graph_deferred AS deferred, "
-            "d.facts_count AS facts_count, chunk_n, ent_n, count(r) AS rel_n ORDER BY id",
+            "d.chunks_count AS expected_count, d.facts_count AS facts_count, "
+            "chunk_ids, ent_n, count(r) AS rel_n ORDER BY id",
             after=after,
         )
         if not docs:
             break
         after = docs[-1]["id"]
         for doc in docs:
+            doc["chunk_ids"].sort()
             digest.update(json.dumps(doc, sort_keys=True, default=str).encode())
-            expected = len(json.loads(doc["chunks"] or "[]"))
-            if doc["chunk_n"] < expected:
+            expected = runner.legacy_chunk_ids(doc["chunks"])
+            if (expected is not None and set(doc["chunk_ids"]) != expected) or (
+                doc["expected_count"] is not None
+                and len(doc["chunk_ids"]) != int(doc["expected_count"])
+            ):
                 blocked["missing_v9_chunks"] = blocked.get("missing_v9_chunks", 0) + 1
             if not doc["deferred"] and doc["facts_count"] is not None:
                 if (doc["ent_n"] + doc["rel_n"]) != int(doc["facts_count"]):
@@ -136,6 +141,7 @@ async def purge_legacy_stores(
             ram_freed_bytes=None,
         )
     async with runner.schema_lease(ws) as owner:
+        ctx = runner.MigrationContext(ws, owner=owner)
         report = await _plan(ctx)
         if report["blocked"]:
             return dict(
@@ -156,23 +162,20 @@ async def purge_legacy_stores(
 
                 async def remove(tx, lbl=label, unidx=unindex, b=batch):
                     res = await tx.run(
-                        f"MATCH (l:`SchemaLease_{ws}` {{id:'lease',owner:$owner}}) "
-                        f"WITH l MATCH (n:`{lbl}`) WITH n LIMIT $batch "
+                        f"MATCH (n:`{lbl}`) WITH n LIMIT $batch "
                         f"{unidx}DETACH DELETE n RETURN count(*) AS n",
-                        owner=owner,
                         batch=b,
                     )
                     row = await res.single()
                     await res.consume()
                     if not row or row["n"] != b:
-                        raise ValueError("Lease or inventory changed during purge")
+                        raise ValueError("Inventory changed during purge")
 
                 await ctx.write("schema.purge_legacy_stores", remove)
                 count -= batch
                 freed += batch
-        async with _pool.get_session() as s:
-            for name in report["indexes"]:
-                await (await s.run(f"DROP VECTOR INDEX `{name}`")).consume()
+        for name in report["indexes"]:
+            await ctx.ddl(f"DROP VECTOR INDEX `{name}`")
         after = await storage_memory(ctx)
     delta = (
         before["memory_tracked"] - after["memory_tracked"]

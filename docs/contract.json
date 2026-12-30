@@ -1,0 +1,8 @@
+{
+  "sha256": {
+    "examples-1.1.0.json": "807c1d668a38cbdae39efa2e7d7bac9e3c0d9ce22f5dbb88e9ed8984b48fcd92",
+    "llms.txt": "9a2f942968e8a591cd8d1b4b13e73b024606c4220c076509037e64254904c57a",
+    "openapi-1.1.0.json": "ee7ddffdf1ef9bd8d88a534efcd32699962717c50cd461e1d3ed6c9a6a792183"
+  },
+  "version": "1.1.0"
+}

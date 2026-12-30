@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Opt-in Caveman views of selected chunks, without rewriting evidence (ADR 017).
+"""Optional compression for the final prompt in FlambeauQueryEngine.
 
-Native reranking and token admission see originals. Only the final prompt
-renderer sees a validated, temporary view; structured results keep originals.
+Reranking, token limits and structured results use the original chunks.
+The HTTP v2 retrieval and answer routes do not call this module.
 """
 
 from __future__ import annotations

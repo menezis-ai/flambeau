@@ -234,7 +234,7 @@ async def extract_batch(rag, chunks, cache, references):
                     {"type": "json_object"} if rag.entity_extraction_use_json else None
                 ),
             )
-            if not isinstance(response, str):
+            if not isinstance(response, str) or not response.strip():
                 raise ValueError("Invalid extraction response")
             now = int(time.time())
             if store is not None:

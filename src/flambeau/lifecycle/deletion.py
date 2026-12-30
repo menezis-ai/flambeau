@@ -52,6 +52,7 @@ async def remove_many(
         async with _pool.acquire_write_slot(), _pool.get_session() as session:
             async with await session.begin_transaction() as tx:
                 with bolt_write_tx_guard():
+                    await jobs.guard_workspace_tx(tx, ws)
                     res = await tx.run(
                         f"UNWIND $ids AS did MATCH (d:`DocStatus_{ws}` {{id: did}})"
                         f"-[:MEMBER_OF]->(:`Folder_{ws}` {{id: $folder}}) "
@@ -67,12 +68,16 @@ async def remove_many(
                     unshare_ids: list[str] = []
                     async for row in res:
                         did = row["id"]
+                        if row["claimed"]:
+                            # Reject the entire request before revoking jobs or
+                            # emitting callbacks for unchanged memberships.
+                            raise jobs.JobBusy(did)
                         rem = sorted(set(row["folders"]) - {fld})
-                        item = Removal(did, row["path"], rem, bool(row["claimed"]))
+                        item = Removal(did, row["path"], rem, False)
                         removals[did] = item
                         if item.physical:
                             physical_ids.append(did)
-                        elif not item.claimed:
+                        else:
                             unshare_ids.append(did)
                     await res.consume()
 
@@ -119,11 +124,15 @@ async def remove_many(
     removals, purged_chunk_ids = await with_conflict_retry(
         f"flambeau.delete[{ws}]", _write_tx, retry_unique_violation=True
     )
-    # Strictly OUTSIDE any open Bolt write transaction!
-    await registry.run_external_vector_delete(ws, purged_chunk_ids)
-    await registry.run_deletion_after_commit(ws, removals)
-    await registry.emit_activity(
-        "document-removed",
-        {"workspace": ws, "folder": fld, "doc_ids": sorted(removals)},
-    )
+    if removals:
+        # A failed external callback cannot undo the database commit.
+        try:
+            await registry.run_deletion_after_commit(
+                ws, removals, chunk_ids=purged_chunk_ids
+            )
+        finally:
+            await registry.emit_activity(
+                "document-removed",
+                {"workspace": ws, "folder": fld, "doc_ids": sorted(removals)},
+            )
     return removals

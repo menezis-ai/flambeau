@@ -198,6 +198,26 @@ def test_cascade_escalation_rrf_and_non_destructive_augmentation():
 
 
 @pytest.mark.parametrize(
+    "budget, expected",
+    [
+        (1, "a"),
+        (2, "ax"),
+        (3, "abx"),
+        (6, "abcdxy"),
+        (8, "abcdefxy"),
+        (10, "abcdefxyz"),
+    ],
+)
+def test_graph_evidence_has_room_without_displacing_the_winner(budget, expected):
+    rows = cascade.augment_with_graph(
+        [{"chunk_id": c} for c in "abcdef"],
+        [{"chunk_id": c} for c in "aaxxyz"],
+        top_k=budget,
+    )
+    assert "".join(r["chunk_id"] for r in rows) == expected
+
+
+@pytest.mark.parametrize(
     "passage,claim,expected",
     [
         (

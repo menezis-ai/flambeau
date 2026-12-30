@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+from contextlib import asynccontextmanager, nullcontext
 from itertools import batched
 from typing import Any
 
@@ -27,10 +28,11 @@ from ..db import pool as _pool
 from ..config import (
     RetrievalFilters,
     resolve_vector_index_capacity,
-    tag_label as _resolve_tag_label,
     validate_identifier,
 )
 from ..db.retry import with_conflict_retry
+from ..spi import PluginRegistry
+from .filters import DocumentScope
 
 logger = logging.getLogger(__name__)
 
@@ -133,6 +135,23 @@ async def ensure_unified_indexes(
             elif itype.startswith("label_text (name: "):
                 existing_text.add(itype.removeprefix("label_text (name: ").rstrip(")"))
 
+        vector_indexes = {
+            chunk_vector_index(ws): clabel,
+            fact_entity_vector_index(ws): elabel,
+            fact_relation_vector_index(ws): rlabel,
+        }
+        existing_vec = {}
+        if embedding_dim and embedding_dim > 0:
+            res_vec = await s.run("SHOW VECTOR INDEX INFO")
+            existing_vec = {r["index_name"]: r["dimension"] async for r in res_vec}
+            await res_vec.consume()
+            for name in vector_indexes:
+                if name in existing_vec and int(existing_vec[name]) != embedding_dim:
+                    raise ValueError(
+                        f"Index {name} has dimension {existing_vec[name]}, "
+                        f"expected {embedding_dim}. Use a compatible workspace or model."
+                    )
+
         for lbl, prop in (
             (clabel, "id"),
             (clabel, "doc_id"),
@@ -156,15 +175,7 @@ async def ensure_unified_indexes(
             )
 
         if embedding_dim and embedding_dim > 0:
-            res_vec = await s.run("SHOW VECTOR INDEX INFO")
-            vec_rows = [dict(r) async for r in res_vec]
-            await res_vec.consume()
-            existing_vec = {str(r.get("index_name") or "") for r in vec_rows}
-            for idx_name, lbl in (
-                (chunk_vector_index(ws), clabel),
-                (fact_entity_vector_index(ws), elabel),
-                (fact_relation_vector_index(ws), rlabel),
-            ):
+            for idx_name, lbl in vector_indexes.items():
                 if idx_name not in existing_vec:
                     await _run_ddl(
                         s,
@@ -201,6 +212,26 @@ _CORE_CHUNK_KEYS = frozenset(
         "meta_json",
     }
 )
+
+
+class OwnershipConflict(ValueError):
+    """An existing chunk or fact ID belongs to another document."""
+
+
+async def _write_owned_batch(tx, label, rows, *, update="SET n = r"):
+    # IDs are workspace-wide. Legacy rows and custom chunkers may generate
+    # collisions even when the documents hold different fenced leases.
+    result = await tx.run(
+        f"UNWIND $rows AS r MERGE (n:`{label}` {{id: r.id}}) "
+        "ON CREATE SET n.doc_id = r.doc_id "
+        "WITH n, r WHERE n.doc_id = r.doc_id "
+        f"{update} RETURN count(*) AS written",
+        rows=rows,
+    )
+    record = await result.single()
+    await result.consume()
+    if not record or record["written"] != len(rows):
+        raise OwnershipConflict("A chunk or fact ID belongs to another document")
 
 
 async def upsert_chunks_v9(
@@ -249,23 +280,17 @@ async def upsert_chunks_v9(
             }
         )
 
-    query = (
-        "UNWIND $rows AS r "
-        f"MERGE (c:`{clabel}` {{id: r.id}}) "
-        "SET c.doc_id = r.doc_id, c.gen = r.gen, c.order_idx = r.order_idx, "
-        "c.file_path = r.file_path, c.content = r.content, "
-        "c.folded_terms = r.folded_terms, c.tokens = r.tokens, "
-        "c.spans_json = r.spans_json, c.meta_json = r.meta_json, "
-        "c.embedding = r.embedding"
+    update = (
+        "SET n.gen = r.gen, n.order_idx = r.order_idx, "
+        "n.file_path = r.file_path, n.content = r.content, "
+        "n.folded_terms = r.folded_terms, n.tokens = r.tokens, "
+        "n.spans_json = r.spans_json, n.meta_json = r.meta_json, "
+        "n.embedding = r.embedding"
     )
-
-    async def _run_batch(runner, batch_rows):
-        res = await runner.run(query, rows=batch_rows)
-        await res.consume()
 
     if tx is not None:
         for batch_rows in batched(rows, WRITE_WINDOW):
-            await _run_batch(tx, list(batch_rows))
+            await _write_owned_batch(tx, clabel, list(batch_rows), update=update)
         return len(rows)
 
     for batch_rows in batched(rows, WRITE_WINDOW):
@@ -274,7 +299,7 @@ async def upsert_chunks_v9(
         async def _attempt(b=batch):
             async with _pool.acquire_write_slot(), _pool.get_session() as s:
                 async with await s.begin_transaction() as t:
-                    await _run_batch(t, b)
+                    await _write_owned_batch(t, clabel, b, update=update)
                     await t.commit()
 
         await with_conflict_retry(
@@ -283,7 +308,9 @@ async def upsert_chunks_v9(
     return len(rows)
 
 
-async def delete_chunks_v9(workspace: str, doc_ids: list[str], *, tx=None) -> int:
+async def delete_chunks_v9(
+    workspace: str, doc_ids: list[str], *, tx=None, except_gen: str | None = None
+) -> int:
     """Remove :Chunk_{ws} nodes safely (REMOVE label before DETACH DELETE for HNSW 3.12)."""
     if not doc_ids:
         return 0
@@ -292,13 +319,14 @@ async def delete_chunks_v9(workspace: str, doc_ids: list[str], *, tx=None) -> in
     ids = sorted(set(doc_ids))
     query = (
         f"MATCH (c:`{clabel}`) WHERE c.doc_id IN $ids "
+        "AND ($keep IS NULL OR c.gen IS NULL OR c.gen <> $keep) "
         f"WITH c LIMIT $limit REMOVE c:`{clabel}` WITH c DETACH DELETE c "
         "RETURN count(*) AS n"
     )
     deleted = 0
     if tx is not None:
         while True:
-            res = await tx.run(query, ids=ids, limit=DELETE_WINDOW)
+            res = await tx.run(query, ids=ids, limit=DELETE_WINDOW, keep=except_gen)
             row = await res.single()
             await res.consume()
             n = int(row["n"]) if row else 0
@@ -311,7 +339,9 @@ async def delete_chunks_v9(workspace: str, doc_ids: list[str], *, tx=None) -> in
         async def _attempt():
             async with _pool.acquire_write_slot(), _pool.get_session() as s:
                 async with await s.begin_transaction() as t:
-                    res = await t.run(query, ids=ids, limit=DELETE_WINDOW)
+                    res = await t.run(
+                        query, ids=ids, limit=DELETE_WINDOW, keep=except_gen
+                    )
                     row = await res.single()
                     await res.consume()
                     await t.commit()
@@ -392,8 +422,6 @@ async def write_facts_v9(
             }
         )
 
-    eq = f"UNWIND $rows AS r MERGE (e:`{elabel}` {{id: r.id}}) " "SET e = r"
-    rq = f"UNWIND $rows AS r MERGE (e:`{rlabel}` {{id: r.id}}) " "SET e = r"
     stamp_q = (
         f"MATCH (d:`DocStatus_{ws}` {{id: $doc_id}}) "
         "SET d.facts_gen = $gen, d.facts_count = $total, "
@@ -401,12 +429,9 @@ async def write_facts_v9(
     )
 
     async def _run_all(runner):
-        for batch_rows in batched(erows, WRITE_WINDOW):
-            res = await runner.run(eq, rows=list(batch_rows))
-            await res.consume()
-        for batch_rows in batched(rrows, WRITE_WINDOW):
-            res = await runner.run(rq, rows=list(batch_rows))
-            await res.consume()
+        for label, rows in ((elabel, erows), (rlabel, rrows)):
+            for batch_rows in batched(rows, WRITE_WINDOW):
+                await _write_owned_batch(runner, label, list(batch_rows))
         res = await runner.run(
             stamp_q,
             doc_id=doc_id,
@@ -474,36 +499,21 @@ async def delete_facts_v9(workspace: str, doc_ids: list[str], *, tx=None) -> int
     return deleted
 
 
-def _scope_doc_clauses(
-    folder: str,
-    filters: RetrievalFilters | None,
-    params: dict[str, Any],
-) -> tuple[str, str]:
-    """Return (extra_match_and_where, tag_clause) for DocStatus node ``d``."""
-    from .filters import (
-        doc_conditions_single as _doc_conditions_single,
-        tag_conditions as _tag_conditions,
-    )
+@asynccontextmanager
+async def read_snapshot():
+    """Share a Memgraph snapshot across search, ranking and evidence hydration."""
+    async with _pool.get_read_session() as session:
+        async with await session.begin_transaction() as tx:
+            yield tx
 
-    conds = [
-        "d.status = 'processed'",
-        "d.__delete_claim IS NULL",
-        "(d.chunk_generation IS NULL OR d.chunk_generation = d.chunk_published_generation)",
-    ]
-    if filters is not None:
-        conds.extend(_doc_conditions_single(filters, params))
-    where = " AND ".join(conds)
-    tag_clause = ""
-    if filters is not None and filters.has_tag:
-        tag_label = _resolve_tag_label(folder)
-        tconds = _tag_conditions(filters, params, "__dtags")
-        if tconds:
-            tag_clause = (
-                f" OPTIONAL MATCH (d)-[:TAGGED_WITH]->(__t:`{tag_label}`) "
-                "WITH node, d, score, collect(DISTINCT toLower(__t.id)) AS __dtags "
-                "WHERE " + " AND ".join(tconds)
-            )
-    return where, tag_clause
+
+_ACTIVE_CHUNK = "(node.gen = d.__native_generation OR (d.__native_generation IS NULL AND node.gen = 'legacy-v8'))"
+_COSINE = (
+    "CASE WHEN $qnorm = 0.0 OR node.embedding IS NULL "
+    "OR size(node.embedding) <> size($embedding) "
+    "OR none(__v IN node.embedding WHERE __v <> 0.0) THEN 0.0 "
+    "ELSE vector_search.cosine_similarity(node.embedding, $embedding) END"
+)
 
 
 async def fast_snapshot_search(
@@ -515,6 +525,8 @@ async def fast_snapshot_search(
     top_k: int,
     filters: RetrievalFilters | None = None,
     min_score: float = 0.0,
+    scope: DocumentScope | None = None,
+    tx=None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     """Single-snapshot dense (HNSW) + lexical (Tantivy) search on :Chunk_{ws}.
 
@@ -530,24 +542,21 @@ async def fast_snapshot_search(
     q_norm = math.sqrt(sum(v * v for v in q_vec))
     tantivy_q, q_terms, _ = _lexical.compile_tantivy_query(query)
 
-    params: dict[str, Any] = {
-        "folder": folder,
-        "embedding": q_vec,
-        "qnorm": q_norm,
-        "min_score": float(min_score),
-        "top_k": int(top_k),
-        "vec_idx": vec_idx,
-        "txt_idx": txt_idx,
-        "tantivy_q": tantivy_q,
-    }
-    doc_where, tag_clause = _scope_doc_clauses(folder, filters, params)
-    pub_cond = "(node.gen = d.__native_generation OR (d.__native_generation IS NULL AND node.gen = 'legacy-v8'))"
-    cosine_expr = (
-        "CASE WHEN $qnorm = 0.0 OR node.embedding IS NULL "
-        "OR size(node.embedding) <> size($embedding) "
-        "OR none(__v IN node.embedding WHERE __v <> 0.0) THEN 0.0 "
-        "ELSE vector_search.cosine_similarity(node.embedding, $embedding) END"
+    scope = scope or DocumentScope.compile(folder, filters)
+    if scope.params["folder"] != folder:
+        raise ValueError("Snapshot folder does not match document scope")
+    params = scope.bind(
+        embedding=q_vec,
+        qnorm=q_norm,
+        min_score=float(min_score),
+        top_k=int(top_k),
+        vec_idx=vec_idx,
+        txt_idx=txt_idx,
+        tantivy_q=tantivy_q,
+        vec_overfetch=0,
+        txt_overfetch=0,
     )
+    doc_where, tag_clause = scope.where, scope.tags("node, d, score")
 
     stats: dict[str, Any] = {
         "folder_chunks": 0,
@@ -558,179 +567,174 @@ async def fast_snapshot_search(
         "fallback_lexical": False,
     }
 
-    async with _pool.get_read_session() as session:
-        async with await session.begin_transaction() as tx:
-            # Cardinality probe inside the same snapshot for adaptive overfetch.
-            cnt_res = await tx.run(
-                f"MATCH (d:`DocStatus_{ws}`)-[:MEMBER_OF]->(:`Folder_{ws}` {{id: $folder}}) "
-                f"WHERE {doc_where} "
-                f"OPTIONAL MATCH (c:`{clabel}` {{doc_id: d.id}}) "
-                "WHERE (c.gen = d.__native_generation OR (d.__native_generation IS NULL AND c.gen = 'legacy-v8')) "
-                "WITH count(c) AS f_cnt "
-                f"MATCH (all_c:`{clabel}`) RETURN f_cnt, count(all_c) AS ws_cnt",
-                **params,
-            )
-            cnt_row = await cnt_res.single()
-            await cnt_res.consume()
-            folder_chunks = int(cnt_row["f_cnt"]) if cnt_row else 0
-            ws_chunks = int(cnt_row["ws_cnt"]) if cnt_row else 0
-            stats["folder_chunks"] = folder_chunks
-            stats["workspace_chunks"] = ws_chunks
-            if folder_chunks == 0:
-                return [], [], stats
+    async with read_snapshot() if tx is None else nullcontext(tx) as tx:
+        # Cardinality probe inside the same snapshot for adaptive overfetch.
+        cnt_res = await tx.run(
+            f"MATCH (d:`DocStatus_{ws}`)-[:MEMBER_OF]->(:`Folder_{ws}` {{id: $folder}}) "
+            f"WHERE {doc_where} {scope.tags()} "
+            f"OPTIONAL MATCH (c:`{clabel}` {{doc_id: d.id}}) "
+            "WHERE (c.gen = d.__native_generation OR (d.__native_generation IS NULL AND c.gen = 'legacy-v8')) "
+            "WITH count(c) AS f_cnt "
+            f"MATCH (all_c:`{clabel}`) RETURN f_cnt, count(all_c) AS ws_cnt",
+            **params,
+        )
+        cnt_row = await cnt_res.single()
+        await cnt_res.consume()
+        folder_chunks = int(cnt_row["f_cnt"]) if cnt_row else 0
+        ws_chunks = int(cnt_row["ws_cnt"]) if cnt_row else 0
+        stats["folder_chunks"] = folder_chunks
+        stats["workspace_chunks"] = ws_chunks
+        if folder_chunks == 0:
+            return [], [], stats
 
-            overfetch = compute_adaptive_overfetch(
-                top_k, folder_chunks=folder_chunks, workspace_chunks=ws_chunks
-            )
-            params["vec_overfetch"] = overfetch
-            params["txt_overfetch"] = overfetch
-            stats["overfetch_vec"] = overfetch
-            stats["overfetch_txt"] = overfetch
+        overfetch = compute_adaptive_overfetch(
+            top_k, folder_chunks=folder_chunks, workspace_chunks=ws_chunks
+        )
+        params["vec_overfetch"] = overfetch
+        params["txt_overfetch"] = overfetch
+        stats["overfetch_vec"] = overfetch
+        stats["overfetch_txt"] = overfetch
 
-            dense_branch = (
-                "CALL vector_search.search($vec_idx, $vec_overfetch, $embedding) "
-                "YIELD node, similarity "
-                "WITH node, similarity AS score WHERE score >= $min_score "
+        dense_branch = (
+            "CALL vector_search.search($vec_idx, $vec_overfetch, $embedding) "
+            "YIELD node, similarity "
+            "WITH node, similarity AS score WHERE score >= $min_score "
+            f"MATCH (d:`DocStatus_{ws}` {{id: node.doc_id}})-[:MEMBER_OF]->(:`Folder_{ws}` {{id: $folder}}) "
+            f"WHERE {doc_where} AND {_ACTIVE_CHUNK} "
+            f"{tag_clause} "
+            "RETURN 'dense' AS arm, node.id AS id, node.doc_id AS doc_id, "
+            "node.gen AS gen, node.file_path AS file_path, node.content AS content, "
+            "score AS score, score AS similarity "
+            "ORDER BY score DESC, id ASC LIMIT $top_k"
+        )
+        if tantivy_q:
+            lex_branch = (
+                "CALL text_search.search($txt_idx, $tantivy_q, {limit: $txt_overfetch}) "
+                "YIELD node, score "
                 f"MATCH (d:`DocStatus_{ws}` {{id: node.doc_id}})-[:MEMBER_OF]->(:`Folder_{ws}` {{id: $folder}}) "
-                f"WHERE {doc_where} AND {pub_cond} "
+                f"WHERE {doc_where} AND {_ACTIVE_CHUNK} "
                 f"{tag_clause} "
-                "RETURN 'dense' AS arm, node.id AS id, node.doc_id AS doc_id, "
+                f"WITH node, score, {_COSINE} AS similarity "
+                "WHERE ($min_score <= 0.0 OR similarity >= $min_score) "
+                "RETURN 'lexical' AS arm, node.id AS id, node.doc_id AS doc_id, "
                 "node.gen AS gen, node.file_path AS file_path, node.content AS content, "
-                "score AS score, score AS similarity "
+                "score AS score, similarity AS similarity "
                 "ORDER BY score DESC, id ASC LIMIT $top_k"
             )
-            if tantivy_q:
-                lex_branch = (
-                    "CALL text_search.search($txt_idx, $tantivy_q, {limit: $txt_overfetch}) "
-                    "YIELD node, score "
-                    f"MATCH (d:`DocStatus_{ws}` {{id: node.doc_id}})-[:MEMBER_OF]->(:`Folder_{ws}` {{id: $folder}}) "
-                    f"WHERE {doc_where} AND {pub_cond} "
-                    f"{tag_clause} "
-                    f"WITH node, score, {cosine_expr} AS similarity "
-                    "WHERE ($min_score <= 0.0 OR similarity >= $min_score) "
-                    "RETURN 'lexical' AS arm, node.id AS id, node.doc_id AS doc_id, "
-                    "node.gen AS gen, node.file_path AS file_path, node.content AS content, "
-                    "score AS score, similarity AS similarity "
-                    "ORDER BY score DESC, id ASC LIMIT $top_k"
-                )
-                union_q = (
-                    f"CALL {{ {dense_branch} UNION ALL {lex_branch} }} "
-                    "RETURN arm, id, doc_id, gen, file_path, content, score, similarity"
-                )
+            union_q = (
+                f"CALL {{ {dense_branch} UNION ALL {lex_branch} }} "
+                "RETURN arm, id, doc_id, gen, file_path, content, score, similarity"
+            )
+        else:
+            union_q = dense_branch
+
+        res = await tx.run(union_q, **params)
+        dense_hits: list[dict[str, Any]] = []
+        lex_hits: list[dict[str, Any]] = []
+        async for row in res:
+            entry = {
+                "id": row["id"],
+                "doc_id": row["doc_id"],
+                "full_doc_id": row["doc_id"],
+                "gen": row["gen"],
+                "__native_generation": row["gen"],
+                "file_path": row["file_path"] or "unknown_source",
+                "content": row["content"] or "",
+                "similarity": float(row["similarity"]),
+                "distance": 1.0 - float(row["similarity"]),
+            }
+            if row["arm"] == "dense":
+                dense_hits.append(entry)
             else:
-                union_q = dense_branch
-
-            res = await tx.run(union_q, **params)
-            dense_hits: list[dict[str, Any]] = []
-            lex_hits: list[dict[str, Any]] = []
-            async for row in res:
-                entry = {
-                    "id": row["id"],
-                    "doc_id": row["doc_id"],
-                    "full_doc_id": row["doc_id"],
-                    "gen": row["gen"],
-                    "__native_generation": row["gen"],
-                    "file_path": row["file_path"] or "unknown_source",
-                    "content": row["content"] or "",
-                    "similarity": float(row["similarity"]),
-                    "distance": 1.0 - float(row["similarity"]),
-                }
-                if row["arm"] == "dense":
-                    dense_hits.append(entry)
-                else:
-                    entry["bm25"] = float(row["score"])
-                    toks = set(_lexical.tokenize(entry["content"]))
-                    ftoks = {_lexical.fold_token(t) for t in toks}
-                    entry["matched_terms"] = [
-                        t
-                        for t in q_terms
-                        if t in toks or _lexical.fold_token(t) in ftoks
-                    ]
-                    lex_hits.append(entry)
-            await res.consume()
-
-            # Bounded scoped-by-folder fallback when a small folder inside a large
-            # workspace didn't fill top_k through global HNSW / Tantivy overfetch.
-            if (
-                len(dense_hits) < min(top_k, folder_chunks)
-                and folder_chunks <= 20_000
-                and ws_chunks > overfetch
-            ):
-                stats["fallback_dense"] = True
-                fb_q = (
-                    f"MATCH (d:`DocStatus_{ws}`)-[:MEMBER_OF]->(:`Folder_{ws}` {{id: $folder}}) "
-                    f"WHERE {doc_where} "
-                    f"MATCH (node:`{clabel}` {{doc_id: d.id}}) WHERE {pub_cond} "
-                    f"WITH node, d, 0.0 AS score {tag_clause} "
-                    f"WITH node, {cosine_expr} AS similarity WHERE similarity >= $min_score "
-                    "RETURN node.id AS id, node.doc_id AS doc_id, node.gen AS gen, "
-                    "node.file_path AS file_path, node.content AS content, similarity "
-                    "ORDER BY similarity DESC, id ASC LIMIT $top_k"
-                )
-                fb_res = await tx.run(fb_q, **params)
-                dense_hits = [
-                    {
-                        "id": r["id"],
-                        "doc_id": r["doc_id"],
-                        "full_doc_id": r["doc_id"],
-                        "gen": r["gen"],
-                        "__native_generation": r["gen"],
-                        "file_path": r["file_path"] or "unknown_source",
-                        "content": r["content"] or "",
-                        "similarity": float(r["similarity"]),
-                        "distance": 1.0 - float(r["similarity"]),
-                    }
-                    async for r in fb_res
+                entry["bm25"] = float(row["score"])
+                toks = set(_lexical.tokenize(entry["content"]))
+                ftoks = {_lexical.fold_token(t) for t in toks}
+                entry["matched_terms"] = [
+                    t for t in q_terms if t in toks or _lexical.fold_token(t) in ftoks
                 ]
-                await fb_res.consume()
+                lex_hits.append(entry)
+        await res.consume()
 
-            if (
-                tantivy_q
-                and len(lex_hits) < min(top_k, folder_chunks)
-                and folder_chunks <= 2_000
-                and ws_chunks > overfetch
-            ):
-                stats["fallback_lexical"] = True
-                fb_lex_q = (
-                    f"MATCH (d:`DocStatus_{ws}`)-[:MEMBER_OF]->(:`Folder_{ws}` {{id: $folder}}) "
-                    f"WHERE {doc_where} "
-                    f"MATCH (node:`{clabel}` {{doc_id: d.id}}) WHERE {pub_cond} "
-                    f"WITH node, d, 0.0 AS score {tag_clause} "
-                    "RETURN id(node) AS nid, node.id AS id, node.doc_id AS doc_id, "
-                    "node.gen AS gen, node.file_path AS file_path, node.content AS content, "
-                    f"{cosine_expr} AS similarity"
-                )
-                fb_res = await tx.run(fb_lex_q, **params)
-                candidates = []
-                async for r in fb_res:
-                    if min_score > 0.0 and float(r["similarity"]) < min_score:
-                        continue
-                    toks = set(_lexical.tokenize(r["content"] or ""))
-                    ftoks = {_lexical.fold_token(t) for t in toks}
-                    matched = [
-                        t
-                        for t in q_terms
-                        if t in toks or _lexical.fold_token(t) in ftoks
-                    ]
-                    if matched:
-                        candidates.append(
-                            {
-                                "id": r["id"],
-                                "doc_id": r["doc_id"],
-                                "full_doc_id": r["doc_id"],
-                                "gen": r["gen"],
-                                "__native_generation": r["gen"],
-                                "file_path": r["file_path"] or "unknown_source",
-                                "content": r["content"] or "",
-                                "similarity": float(r["similarity"]),
-                                "distance": 1.0 - float(r["similarity"]),
-                                "bm25": float(len(matched)),
-                                "matched_terms": matched,
-                            }
-                        )
-                await fb_res.consume()
-                candidates.sort(key=lambda x: (-x["bm25"], -x["similarity"], x["id"]))
-                lex_hits = candidates[:top_k]
+        # Bounded scoped-by-folder fallback when a small folder inside a large
+        # workspace didn't fill top_k through global HNSW / Tantivy overfetch.
+        if (
+            len(dense_hits) < min(top_k, folder_chunks)
+            and folder_chunks <= 20_000
+            and ws_chunks > overfetch
+        ):
+            stats["fallback_dense"] = True
+            fb_q = (
+                f"MATCH (d:`DocStatus_{ws}`)-[:MEMBER_OF]->(:`Folder_{ws}` {{id: $folder}}) "
+                f"WHERE {doc_where} "
+                f"MATCH (node:`{clabel}` {{doc_id: d.id}}) WHERE {_ACTIVE_CHUNK} "
+                f"WITH node, d, 0.0 AS score {tag_clause} "
+                f"WITH node, {_COSINE} AS similarity WHERE similarity >= $min_score "
+                "RETURN node.id AS id, node.doc_id AS doc_id, node.gen AS gen, "
+                "node.file_path AS file_path, node.content AS content, similarity "
+                "ORDER BY similarity DESC, id ASC LIMIT $top_k"
+            )
+            fb_res = await tx.run(fb_q, **params)
+            dense_hits = [
+                {
+                    "id": r["id"],
+                    "doc_id": r["doc_id"],
+                    "full_doc_id": r["doc_id"],
+                    "gen": r["gen"],
+                    "__native_generation": r["gen"],
+                    "file_path": r["file_path"] or "unknown_source",
+                    "content": r["content"] or "",
+                    "similarity": float(r["similarity"]),
+                    "distance": 1.0 - float(r["similarity"]),
+                }
+                async for r in fb_res
+            ]
+            await fb_res.consume()
+
+        if (
+            tantivy_q
+            and len(lex_hits) < min(top_k, folder_chunks)
+            and folder_chunks <= 2_000
+            and ws_chunks > overfetch
+        ):
+            stats["fallback_lexical"] = True
+            fb_lex_q = (
+                f"MATCH (d:`DocStatus_{ws}`)-[:MEMBER_OF]->(:`Folder_{ws}` {{id: $folder}}) "
+                f"WHERE {doc_where} "
+                f"MATCH (node:`{clabel}` {{doc_id: d.id}}) WHERE {_ACTIVE_CHUNK} "
+                f"WITH node, d, 0.0 AS score {tag_clause} "
+                "RETURN id(node) AS nid, node.id AS id, node.doc_id AS doc_id, "
+                "node.gen AS gen, node.file_path AS file_path, node.content AS content, "
+                f"{_COSINE} AS similarity"
+            )
+            fb_res = await tx.run(fb_lex_q, **params)
+            candidates = []
+            async for r in fb_res:
+                if min_score > 0.0 and float(r["similarity"]) < min_score:
+                    continue
+                toks = set(_lexical.tokenize(r["content"] or ""))
+                ftoks = {_lexical.fold_token(t) for t in toks}
+                matched = [
+                    t for t in q_terms if t in toks or _lexical.fold_token(t) in ftoks
+                ]
+                if matched:
+                    candidates.append(
+                        {
+                            "id": r["id"],
+                            "doc_id": r["doc_id"],
+                            "full_doc_id": r["doc_id"],
+                            "gen": r["gen"],
+                            "__native_generation": r["gen"],
+                            "file_path": r["file_path"] or "unknown_source",
+                            "content": r["content"] or "",
+                            "similarity": float(r["similarity"]),
+                            "distance": 1.0 - float(r["similarity"]),
+                            "bm25": float(len(matched)),
+                            "matched_terms": matched,
+                        }
+                    )
+            await fb_res.consume()
+            candidates.sort(key=lambda x: (-x["bm25"], -x["similarity"], x["id"]))
+            lex_hits = candidates[:top_k]
 
     return dense_hits, lex_hits, stats
 
@@ -741,32 +745,21 @@ async def revalidate_doc_generations(
     doc_generations: dict[str, str],
     *,
     filters: RetrievalFilters | None = None,
+    plugins: PluginRegistry | None = None,
 ) -> bool:
     """Lightweight pre-LLM / pre-emit revalidation on (doc_id, gen) without re-reading chunk text."""
     if not doc_generations:
         return True
     ws = validate_identifier(workspace, "workspace")
     pairs = [{"doc_id": did, "gen": gen} for did, gen in doc_generations.items()]
-    params: dict[str, Any] = {"folder": folder, "pairs": pairs}
-    doc_where, tag_clause = _scope_doc_clauses(folder, filters, params)
-    if tag_clause:
-        from .filters import tag_conditions as _tag_conditions
-
-        tag_label = _resolve_tag_label(folder)
-        tconds = _tag_conditions(filters, params, "__dtags")
-        tag_check = (
-            f" OPTIONAL MATCH (d)-[:TAGGED_WITH]->(__t:`{tag_label}`) "
-            "WITH d, collect(DISTINCT toLower(__t.id)) AS __dtags "
-            "WHERE " + " AND ".join(tconds)
-        )
-    else:
-        tag_check = ""
+    scope = DocumentScope.compile(folder, filters, plugins)
+    params = scope.bind(pairs=pairs)
     query = (
         "UNWIND $pairs AS pair "
         f"MATCH (d:`DocStatus_{ws}` {{id: pair.doc_id}})-[:MEMBER_OF]->(:`Folder_{ws}` {{id: $folder}}) "
-        f"WHERE {doc_where} "
+        f"WHERE {scope.where} "
         "AND (d.__native_generation = pair.gen OR (d.__native_generation IS NULL AND pair.gen = 'legacy-v8')) "
-        f"{tag_check} "
+        f"{scope.tags()} "
         "RETURN count(DISTINCT d.id) AS valid_count"
     )
     async with _pool.get_read_session() as session:
@@ -774,6 +767,135 @@ async def revalidate_doc_generations(
         row = await res.single()
         await res.consume()
     return bool(row and int(row["valid_count"]) == len(doc_generations))
+
+
+async def _walk_relations(tx, ws, docs, seeds, stats):
+    """Run the scoped path planner with one expansion budget shared by the seeds."""
+    from . import source_graph as sg, source_graph_index as sgi, traversal
+
+    max_hops, paths_per_seed, penalty = traversal._graph_traversal_config()
+    budget = sg._max_expansions()
+    neighbors = sg._max_neighbors()
+    seeds = list(dict.fromkeys(seeds))[:budget]
+    walks = {
+        seed: sg._PathWalk(
+            seed, budget // len(seeds), max_hops, penalty, paths_per_seed
+        )
+        for seed in seeds
+    }
+    for hop in range(1, max_hops + 1):
+        names = {path[-1] for walk in walks.values() for path, _ in walk.frontier}
+        if not names:
+            break
+        adjacency = await neighbor_edges_v9(
+            ws, docs, sorted(names), width=min(neighbors, budget // len(names)), tx=tx
+        )
+        for walk in walks.values():
+            for path, total in walk.frontier:
+                walk.add_neighbors(path, total, adjacency[path[-1]])
+            if walk.pending:
+                stats["hops"] = hop
+            walk.advance(hop)
+    paths = {
+        seed: sg._rank_paths(seed, walk.candidates, paths_per_seed)
+        for seed, walk in walks.items()
+    }
+    edges = traversal._edge_metadata_from_paths(seeds, paths)
+    ordered = sorted(
+        edges, key=lambda pair: traversal._graph_candidate_key(edges[pair])
+    )
+    return [sgi._relation_id(pair) for pair in ordered]
+
+
+async def graph_snapshot_search(
+    tx,
+    workspace: str,
+    scope: DocumentScope,
+    query_embedding,
+    *,
+    top_k: int,
+    min_score: float,
+    stats: dict[str, Any],
+) -> list[dict[str, Any]] | None:
+    """Return scoped graph evidence, or None when no ranking could take place."""
+    from .source_graph import _fact_caps
+
+    ws = validate_identifier(workspace, "workspace")
+    per_key, limit = _fact_caps()
+    # Bound the metadata sent over Bolt independently of the size of the
+    # indexed corpus. A large facts_count can still use the HNSW branch.
+    result = await tx.run(
+        f"MATCH (d:`DocStatus_{ws}`)-[:MEMBER_OF]->(:`Folder_{ws}` {{id: $folder}}) "
+        f"WHERE {scope.where} AND NOT coalesce(d.__graph_deferred, false) "
+        f"AND d.facts_gen IS NOT NULL AND d.facts_count > 0 {scope.tags()} "
+        "RETURN d.id AS id, d.facts_gen AS gen, d.facts_count AS facts LIMIT $doc_limit",
+        **scope.bind(doc_limit=limit + 1),
+    )
+    docs = [dict(row) async for row in result]
+    await result.consume()
+    if not docs or len(docs) > limit:
+        stats["limited"] = bool(docs)
+        return None
+
+    entities = await rank_facts_v9(
+        ws, docs, "node", query_embedding, top_k=top_k, tx=tx
+    )
+    relations = await rank_facts_v9(
+        ws, docs, "edge", query_embedding, top_k=top_k, tx=tx
+    )
+    stats["entity_keys"] = len(entities)
+    stats["relation_keys"] = len(relations)
+    nearby = await _walk_relations(tx, ws, docs, (e["name"] for e in entities), stats)
+    relation_ids = list(dict.fromkeys([r["id"] for r in relations] + nearby))
+    entity_ids = [e["id"] for e in entities]
+    owners: dict[tuple[str, str], dict[str, str]] = {}
+    generations = {d["id"]: d["gen"] for d in docs}
+    for kind, keys in (("edge", relation_ids), ("node", entity_ids)):
+        grouped = await hydrate_v9(
+            ws,
+            docs,
+            kind,
+            keys,
+            per_key=min(4, per_key),
+            total=min(top_k * 2, limit // 2),
+            tx=tx,
+        )
+        for key in keys:
+            for fact in grouped.get(key, ()):
+                stats["facts_hydrated"] += 1
+                did, cid = fact["doc_id"], fact["source_id"]
+                if cid and did in generations:
+                    owners[did, cid] = {
+                        "doc_id": did,
+                        "chunk_id": cid,
+                        "facts_gen": generations[did],
+                    }
+    if not owners:
+        return []
+
+    # A fact source ID alone is insufficient. Verify both the publication of
+    # the fact and the current owner/generation of the underlying text. Older
+    # documents may have separate fact and text generation identifiers.
+    vec = [float(v) for v in query_embedding]
+    result = await tx.run(
+        "UNWIND $owners AS owner "
+        f"MATCH (d:`DocStatus_{ws}` {{id: owner.doc_id}})-[:MEMBER_OF]->(:`Folder_{ws}` {{id: $folder}}) "
+        f"WHERE {scope.where} AND d.facts_gen = owner.facts_gen "
+        f"MATCH (node:`{chunk_label(ws)}` {{id: owner.chunk_id}}) "
+        f"WHERE node.doc_id = d.id AND {_ACTIVE_CHUNK} "
+        f"AND ($min_score <= 0.0 OR {_COSINE} >= $min_score) {scope.tags('d, node')} "
+        "RETURN node.id AS chunk_id, d.id AS doc_id, node.gen AS gen, "
+        "node.file_path AS file_path, node.content AS content",
+        **scope.bind(
+            owners=list(owners.values()),
+            embedding=vec,
+            qnorm=math.sqrt(sum(v * v for v in vec)),
+            min_score=float(min_score),
+        ),
+    )
+    found = {(r["doc_id"], r["chunk_id"]): dict(r) async for r in result}
+    await result.consume()
+    return [found[key] for key in owners if key in found]
 
 
 async def rank_facts_v9(
@@ -785,6 +907,7 @@ async def rank_facts_v9(
     top_k: int,
     threshold: float = 0.0,
     exact_threshold: int = FACT_EXACT_THRESHOLD,
+    tx=None,
 ) -> list[dict[str, Any]]:
     """Rank :FactEntity_{ws} or :FactRelation_{ws} with conditional HNSW (> 15k facts)."""
     if not docs or top_k <= 0:
@@ -810,7 +933,7 @@ async def rank_facts_v9(
         for d in docs
     }
 
-    async with _pool.get_read_session() as session:
+    async with _pool.get_read_session() if tx is None else nullcontext(tx) as session:
         if folder_facts <= exact_threshold:
             return await _rank_facts_exact(
                 session, label, allowed_map, is_node, q_list, qnorm, threshold, top_k
@@ -1005,28 +1128,20 @@ async def cleanup_unreferenced_facts_v9(workspace: str, doc_id: str, *, tx=None)
     return total
 
 
-async def stage_facts_v9(
-    workspace: str,
+async def prepare_facts_v9(
     doc_id: str,
+    gen: str,
     record: dict[str, Any],
-    embed_backend,
-    *,
-    write_window_tx=None,
-) -> tuple[str, int]:
-    """Compute embeddings and stage :FactEntity_{ws} and :FactRelation_{ws} only."""
-    from uuid import uuid4
-
+    embed,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Build generation-owned fact rows without opening a database transaction."""
     from . import source_graph_index as sgi
 
-    ws = validate_identifier(workspace, "workspace")
-    gen = uuid4().hex
     nodes = record.get("nodes") or []
     edges = record.get("edges") or []
     node_texts = [sgi.embedding_text("nodes", f) for f in nodes]
     edge_texts = [sgi.embedding_text("edges", f) for f in edges]
-    all_vectors = await sgi.embed_texts(
-        embed_backend, node_texts + edge_texts, concurrency=1
-    )
+    all_vectors = await embed(node_texts + edge_texts)
     node_vecs = all_vectors[: len(nodes)]
     edge_vecs = all_vectors[len(nodes) :]
 
@@ -1077,6 +1192,30 @@ async def stage_facts_v9(
             }
         )
 
+    return erows, rrows
+
+
+async def stage_facts_v9(
+    workspace: str,
+    doc_id: str,
+    record: dict[str, Any],
+    embed_backend,
+    *,
+    write_window_tx=None,
+) -> tuple[str, int]:
+    """Compute embeddings and stage :FactEntity_{ws} and :FactRelation_{ws} only."""
+    from uuid import uuid4
+
+    from . import source_graph_index as sgi
+
+    ws = validate_identifier(workspace, "workspace")
+    gen = uuid4().hex
+    erows, rrows = await prepare_facts_v9(
+        doc_id,
+        gen,
+        record,
+        lambda texts: sgi.embed_texts(embed_backend, texts, concurrency=1),
+    )
     elabel = fact_entity_label(ws)
     rlabel = fact_relation_label(ws)
     for label, rows in ((elabel, erows), (rlabel, rrows)):
@@ -1148,6 +1287,7 @@ async def hydrate_v9(
     *,
     per_key: int,
     total: int,
+    tx=None,
 ) -> dict[str, list[dict[str, Any]]]:
     """Hydrate selected keys from :FactEntity_{ws} or :FactRelation_{ws}."""
     from . import source_graph_index as sgi
@@ -1176,7 +1316,7 @@ async def hydrate_v9(
             "weight: f.weight, hide_description: f.hide_description}"
         )
     facts: dict[str, list[dict[str, Any]]] = {}
-    async with _pool.get_read_session() as session:
+    async with _pool.get_read_session() if tx is None else nullcontext(tx) as session:
         res = await session.run(
             "WITH $allowed AS allowed UNWIND $ids AS rid "
             "CALL { WITH rid, allowed "
@@ -1250,7 +1390,12 @@ def _v9_hop_query(rlabel: str, scope: str, body: str, columns: str) -> str:
 
 
 async def neighbor_edges_v9(
-    workspace: str, docs: list[dict[str, Any]], names, *, width: int
+    workspace: str,
+    docs: list[dict[str, Any]],
+    names,
+    *,
+    width: int,
+    tx=None,
 ) -> dict[str, list[tuple[tuple[str, str], float]]]:
     wanted = list(dict.fromkeys(str(n) for n in names))
     adjacency: dict[str, dict[tuple[str, str], float]] = {n: {} for n in wanted}
@@ -1259,7 +1404,7 @@ async def neighbor_edges_v9(
     ws = validate_identifier(workspace, "workspace")
     rlabel = fact_relation_label(ws)
     allowed, scope = _v9_fact_scope(docs)
-    async with _pool.get_read_session() as session:
+    async with _pool.get_read_session() if tx is None else nullcontext(tx) as session:
         res = await session.run(
             _v9_hop_query(
                 rlabel,

@@ -61,6 +61,32 @@ def test_storage_filters_doc_tag_groups_properties_and_spi():
         filters.doc_conditions_single(bad_prop, {})
 
 
+def test_document_scope_groups_alternatives_and_rejects_parameter_substitution():
+    class _Scope:
+        key = "allowed"
+
+        def doc_predicates(self, folder, scope, params):
+            params[self.key] = "A"
+            return [f"d.id = ${self.key} OR d.file_path = ${self.key}"]
+
+        async def prepare_scope(self, folder, scope, runtime):
+            pass
+
+    reg = PluginRegistry()
+    plugin = _Scope()
+    reg.register(plugin)
+    rf = RetrievalFilters(doc_any=frozenset({"A"}), tag_all=frozenset({"Blue"}))
+    scope = filters.DocumentScope.compile("folder", rf, reg)
+    assert scope.where.endswith(" AND (d.id = $allowed OR d.file_path = $allowed)")
+    assert scope.params["tag_all"] == ["blue"]
+    with pytest.raises(filters.ScopePredicateError):
+        scope.bind(allowed="B")
+    for key in ("folder", "doc_any", "tag_all"):
+        plugin.key = key
+        with pytest.raises(filters.ScopePredicateError):
+            filters.DocumentScope.compile("folder", rf, reg)
+
+
 def test_traversal_config_bounds_and_path_metadata_aggregation(monkeypatch):
     monkeypatch.setenv("FLAMBEAU_GRAPH_MAX_HOPS", "3")
     monkeypatch.setenv("FLAMBEAU_GRAPH_PATHS_PER_SEED", "5")

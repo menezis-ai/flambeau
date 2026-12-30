@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Exact BM25 over an authorized, repeatable stream of document chunks.
+"""Tokenization, Tantivy queries and a separate streaming BM25 helper.
 
-A document for BM25 is one chunk. The caller opens the read snapshot and
-supplies only eligible rows. Keep document frequencies only for query terms.
-Small result sets retain compact postings, never a copy of the corpus. If
-that budget is exceeded, a second pass in the same snapshot scores every hit.
+The runtime sends the compiled text query to Memgraph. Callers of the Python
+BM25 helper supply a repeatable stream of eligible chunks. Its second pass
+is needed only when matching postings exceed the in-memory budget.
 """
 
 from __future__ import annotations
@@ -67,12 +66,7 @@ def tokenize(text: str) -> list[str]:
 
 
 def folded_terms(text: str) -> str:
-    """Compact ASCII-folded terms for accented/ligature tokens only.
-
-    Pure ASCII/English content returns ``""`` (zero RAM overhead). French text
-    retains only deduplicated, sorted ASCII forms of its accented tokens
-    (~20-40 bytes per chunk) for Memgraph Tantivy multi-property indexing.
-    """
+    """Return deduplicated ASCII forms of non-ASCII tokens for text indexing."""
     if not text or text.isascii():
         return ""
     # Use lower() (not casefold()) to detect non-ASCII tokens such as 'ß' that
@@ -93,12 +87,10 @@ def _is_identifier(token: str) -> bool:
 def compile_tantivy_query(
     query: str, *, max_terms: int = 24
 ) -> tuple[str, list[str], set[str]]:
-    """Compile arbitrary user text into a safe, injection-proof Tantivy query.
+    """Build a field-qualified Tantivy query from validated tokens.
 
-    Memgraph 3.12.0 exposes node properties under the ``data.<prop>`` JSON
-    object field in Tantivy (verified empirically via ``meta.json``). Raw user
-    punctuation like ``:``, ``(``, ``)``, ``[``, ``]``, ``/``, ``?`` raises a
-    Tantivy Syntax Error, so every clause is validated and field-qualified.
+    Memgraph exposes node properties under the data object in Tantivy.
+    Punctuation outside the supported identifier syntax is discarded.
     """
     raw_terms = list(dict.fromkeys(tokenize(query)))
     clauses: list[str] = []

@@ -384,11 +384,11 @@ async def test_source_graph_legacy_conversion_and_v9_projection_live_memgraph(
         await unified.upsert_chunks_v9(ws, chunk_entries)
 
         # Force tiny overfetch so global HNSW misses cs1 and triggers the scoped tiny-folder fallback!
-        monkeypatch.setattr(unified, "_OVERFETCH_MIN", 1)
-        monkeypatch.setattr(unified, "_OVERFETCH_MAX", 1)
-        dense_fb, lex_fb, _ = await unified.fast_snapshot_search(
+        monkeypatch.setattr(unified, "compute_adaptive_overfetch", lambda *a, **k: 1)
+        dense_fb, lex_fb, stats = await unified.fast_snapshot_search(
             ws, "f_small", "cle secrete ZZ-7700", [0.99, 0.0, 0.14, 0.0], top_k=2
         )
+        assert stats["fallback_dense"]
         assert dense_fb and dense_fb[0]["id"] == "cs1"
         assert lex_fb and lex_fb[0]["id"] == "cs1"
 

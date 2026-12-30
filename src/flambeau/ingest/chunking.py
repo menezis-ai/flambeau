@@ -221,17 +221,19 @@ def _fixed(tokenizer, text, cap, overlap, params):
                     _source_span={"start": start, "end": start + len(body)},
                 )
             )
+            if pos + cap >= len(tokens):
+                break
             cursor += len(tokenizer.decode(window[:step]))
         offset += len(section) + len(split or "")
     return chunks
 
 
-def _fixed_document(tokenizer, text, size, cap, overlap, params):
+def _fixed_document(tokenizer, text, cap, overlap, params):
     if not params.get("split_by_character"):
         tables = _markdown_tables(text)
         if tables:
             return chunk_tables(tokenizer, text, tables, cap, min(overlap, cap - 1))
-    return _fixed(tokenizer, text, size, overlap, params)
+    return _fixed(tokenizer, text, cap, min(overlap, cap - 1), params)
 
 
 def _without_references(text, spans):
@@ -484,7 +486,7 @@ async def build_chunks(rag, doc_id, file_path, full):
             )
         if not chunks:
             chunks = await asyncio.to_thread(
-                _fixed_document, rag.tokenizer, text, size, cap, overlap, params
+                _fixed_document, rag.tokenizer, text, cap, overlap, params
             )
     if rag.embedding_token_limit and rag.embedding_token_limit > 0:
         final = []
@@ -502,7 +504,7 @@ async def build_chunks(rag, doc_id, file_path, full):
                 chunk["content"],
                 (0, len(chunk["content"])),
                 rag.embedding_token_limit,
-                max(0, rag.embedding_chunk_overlap_token_size),
+                min(overlap, rag.embedding_token_limit - 1),
                 None,
             )
             for part in parts:

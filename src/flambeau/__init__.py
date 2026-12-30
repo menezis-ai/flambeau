@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Flambeau — Document-owned graph and hybrid retrieval engine on Memgraph."""
 
+from importlib.metadata import version
+
 from .client import FlambeauClient
 from .config import FlambeauConfig, RetrievalFilters
 from .runtime import FlambeauRuntime
@@ -12,13 +14,14 @@ from .spi import (
     DocumentParserPlugin,
     ExternalIOInsideBoltTransactionError,
     PluginRegistry,
+    PostCommitError,
     SchemaPlugin,
     ScopePredicateError,
     ScopePredicatePlugin,
     VectorBackendPlugin,
 )
 
-__version__ = "1.0.1"
+__version__ = version("flambeau")
 
 __all__ = [
     "__version__",
@@ -26,6 +29,7 @@ __all__ = [
     "FlambeauConfig",
     "FlambeauRuntime",
     "PluginRegistry",
+    "PostCommitError",
     "RetrievalFilters",
     "ActivitySinkPlugin",
     "AdmissionPolicyPlugin",

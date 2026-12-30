@@ -12,3 +12,11 @@ coverage.xml
 htmlcov/
 target/
 Cargo.lock
+
+.DS_Store
+.env
+.env.*
+!.env.example
+
+# Local review reports
+audit/

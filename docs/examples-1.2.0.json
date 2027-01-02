@@ -1,0 +1,279 @@
+{
+  "answer": {
+    "conflict_events": [
+      {
+        "sources": [],
+        "status": "query_failed",
+        "type": "done"
+      }
+    ],
+    "events": [
+      {
+        "text": "Atlas uses a battery [1].",
+        "type": "delta"
+      },
+      {
+        "meta": {
+          "context_tokens": 18,
+          "escalated": false,
+          "graph": {
+            "entity_keys": 0,
+            "facts_hydrated": 0,
+            "hops": 0,
+            "limited": false,
+            "passages_added": 0,
+            "relation_keys": 0
+          },
+          "latency_ms": {
+            "embedding": 2.0,
+            "llm": 5.0,
+            "search": 3.0,
+            "total": 12.0
+          },
+          "strategy_requested": "auto",
+          "strategy_used": "fast"
+        },
+        "sources": [
+          {
+            "chunk_id": "c1",
+            "document_id": "atlas",
+            "file_path": "atlas.md",
+            "generation": "g1",
+            "n": 1
+          }
+        ],
+        "status": "grounded",
+        "type": "done"
+      }
+    ],
+    "request": {
+      "budget": "standard",
+      "folder": "ops",
+      "query": "What powers Atlas?",
+      "scope": {
+        "docs": [],
+        "tags": []
+      },
+      "strategy": "auto",
+      "stream": false
+    },
+    "result": {
+      "answer": "Atlas uses a battery [1].",
+      "meta": {
+        "context_tokens": 18,
+        "escalated": false,
+        "graph": {
+          "entity_keys": 0,
+          "facts_hydrated": 0,
+          "hops": 0,
+          "limited": false,
+          "passages_added": 0,
+          "relation_keys": 0
+        },
+        "latency_ms": {
+          "embedding": 2.0,
+          "llm": 5.0,
+          "search": 3.0,
+          "total": 12.0
+        },
+        "strategy_requested": "auto",
+        "strategy_used": "fast"
+      },
+      "sources": [
+        {
+          "chunk_id": "c1",
+          "document_id": "atlas",
+          "file_path": "atlas.md",
+          "generation": "g1",
+          "n": 1
+        }
+      ],
+      "status": "grounded"
+    },
+    "stream_request": {
+      "budget": "standard",
+      "folder": "ops",
+      "query": "What powers Atlas?",
+      "scope": {
+        "docs": [],
+        "tags": []
+      },
+      "strategy": "auto",
+      "stream": true
+    }
+  },
+  "delete": {
+    "document_id": "atlas",
+    "hooks_status": "ok",
+    "physically_deleted": true,
+    "remaining_folders": []
+  },
+  "documents": {
+    "parked": {
+      "document_id": "atlas",
+      "folder": "ops",
+      "status": "parked"
+    },
+    "processed": {
+      "chunks": 1,
+      "document_id": "atlas",
+      "facts": 0,
+      "folder": "ops",
+      "generation": "g1",
+      "status": "processed"
+    },
+    "request": {
+      "allocation": "deferred",
+      "document_id": "atlas",
+      "file_path": "atlas.md",
+      "folder": "ops",
+      "metadata": {},
+      "text": "Atlas uses a battery."
+    }
+  },
+  "note": "Illustrative values. Send the request object only.",
+  "retrieve": {
+    "empty": {
+      "doc_generations": {},
+      "meta": {
+        "context_tokens": 0,
+        "escalated": false,
+        "graph": {
+          "entity_keys": 0,
+          "facts_hydrated": 0,
+          "hops": 0,
+          "limited": false,
+          "passages_added": 0,
+          "relation_keys": 0
+        },
+        "latency_ms": {
+          "embedding": 2.0,
+          "llm": 0.0,
+          "search": 3.0,
+          "total": 5.0
+        },
+        "strategy_requested": "auto",
+        "strategy_used": "fast"
+      },
+      "passages": [],
+      "sources": []
+    },
+    "request": {
+      "budget": "standard",
+      "folder": "ops",
+      "query": "Atlas",
+      "scope": {
+        "docs": [
+          "atlas"
+        ],
+        "tags": []
+      },
+      "strategy": "auto"
+    },
+    "result": {
+      "doc_generations": {
+        "atlas": "g1"
+      },
+      "meta": {
+        "context_tokens": 18,
+        "escalated": false,
+        "graph": {
+          "entity_keys": 0,
+          "facts_hydrated": 0,
+          "hops": 0,
+          "limited": false,
+          "passages_added": 0,
+          "relation_keys": 0
+        },
+        "latency_ms": {
+          "embedding": 2.0,
+          "llm": 0.0,
+          "search": 3.0,
+          "total": 5.0
+        },
+        "strategy_requested": "auto",
+        "strategy_used": "fast"
+      },
+      "passages": [
+        {
+          "n": 1,
+          "text": "Atlas uses a battery."
+        }
+      ],
+      "sources": [
+        {
+          "chunk_id": "c1",
+          "document_id": "atlas",
+          "file_path": "atlas.md",
+          "generation": "g1",
+          "n": 1
+        }
+      ]
+    },
+    "trace_request": {
+      "budget": "standard",
+      "folder": "ops",
+      "include_trace": true,
+      "query": "Atlas",
+      "scope": {
+        "docs": [
+          "atlas"
+        ],
+        "tags": []
+      },
+      "strategy": "auto"
+    },
+    "trace_result": {
+      "doc_generations": {
+        "atlas": "g1"
+      },
+      "meta": {
+        "context_tokens": 18,
+        "escalated": false,
+        "graph": {
+          "entity_keys": 0,
+          "facts_hydrated": 0,
+          "hops": 0,
+          "limited": false,
+          "passages_added": 0,
+          "relation_keys": 0
+        },
+        "latency_ms": {
+          "embedding": 2.0,
+          "llm": 0.0,
+          "search": 3.0,
+          "total": 5.0
+        },
+        "strategy_requested": "auto",
+        "strategy_used": "fast"
+      },
+      "passages": [
+        {
+          "n": 1,
+          "text": "Atlas uses a battery."
+        }
+      ],
+      "sources": [
+        {
+          "chunk_id": "c1",
+          "document_id": "atlas",
+          "file_path": "atlas.md",
+          "generation": "g1",
+          "n": 1
+        }
+      ],
+      "trace": [
+        {
+          "dense_rank": 1,
+          "lexical_rank": 1,
+          "matched_identifiers": [],
+          "n": 1,
+          "rrf_rank": 1,
+          "rrf_score": 0.18181818181818182,
+          "selected_by": "fast"
+        }
+      ]
+    }
+  },
+  "version": "1.2.0"
+}

@@ -1,19 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Zero-dependency lexical and Tantivy query-compilation primitives for
+//! Lexical and Tantivy query-compilation primitives for
 //! [Flambeau](https://flambeau.dev).
 //!
-//! These primitives match the reference Python runtime behavior:
-//! - Unicode dash normalization (`AB‑4821` -> `ab-4821`).
-//! - Compact ASCII diacritic and European ligature folding (`folded_terms`),
-//!   emitting an empty string for pure ASCII/English chunks (zero RAM overhead).
+//! CI compares these primitives with the Python runtime on a shared corpus:
+//! - NFKC, full case folding and dash normalization (`ＡＢ‑４８２１` -> `ab-4821`).
+//! - Diacritic and European ligature folding (`folded_terms`), emitting
+//!   an empty string for ASCII chunks.
 //! - Identifier-preserving tokenization (`AB-4821`, `ORA-01555`, `v1.2.5`).
-//! - Injection-proof Tantivy query compilation targeting Memgraph 3.12+
+//! - Field-qualified Tantivy query compilation targeting Memgraph 3.12+
 //!   `data.content` and `data.folded_terms` fields.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+use caseless::Caseless;
 use std::collections::{BTreeSet, HashSet};
+use unicode_general_category::{get_general_category, GeneralCategory};
+use unicode_normalization::UnicodeNormalization;
 
 /// Result of compiling user text into a safe Memgraph Tantivy query.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,8 +29,8 @@ pub struct CompiledQuery {
     pub identifiers: BTreeSet<String>,
 }
 
-fn is_unicode_dash(ch: char) -> bool {
-    matches!(
+fn normalize_dash(ch: char) -> char {
+    if matches!(
         ch,
         '\u{2010}' // hyphen
         | '\u{2011}' // non-breaking hyphen
@@ -39,99 +42,81 @@ fn is_unicode_dash(ch: char) -> bool {
         | '\u{FE58}' // small em dash
         | '\u{FE63}' // small hyphen-minus
         | '\u{FF0D}' // fullwidth hyphen-minus
-    )
+    ) {
+        '-'
+    } else {
+        ch
+    }
 }
 
 fn is_word_char(ch: char) -> bool {
-    ch.is_alphanumeric() && ch != '_'
+    if ch.is_ascii() {
+        return ch.is_ascii_alphanumeric();
+    }
+    // Python's [^\W_] accepts letters and numbers. Rust's is_alphabetic
+    // additionally accepts combining marks in scripts such as Arabic.
+    use GeneralCategory::*;
+    matches!(
+        get_general_category(ch),
+        UppercaseLetter
+            | LowercaseLetter
+            | TitlecaseLetter
+            | ModifierLetter
+            | OtherLetter
+            | DecimalNumber
+            | LetterNumber
+            | OtherNumber
+    )
 }
 
 fn is_join_punct(ch: char) -> bool {
     matches!(ch, '.' | '/' | '_' | ':' | '@' | '+' | '#' | '-')
 }
 
-fn is_combining_mark(ch: char) -> bool {
-    matches!(
-        ch as u32,
-        0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F
-    )
-}
-
-/// Normalize dashes and letter case consistently across chunks and queries.
+/// Apply NFKC, full Unicode case folding and dash normalization in that order.
 ///
 /// Pure ASCII inputs follow a fast path with no Unicode dash scanning.
 pub fn normalize(text: &str) -> String {
     if text.is_ascii() {
         return text.to_ascii_lowercase();
     }
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        if is_unicode_dash(ch) {
-            out.push('-');
-        } else {
-            for lower in ch.to_lowercase() {
-                out.push(lower);
-            }
-        }
-    }
-    out
+    text.nfkc()
+        .default_case_fold()
+        .map(normalize_dash)
+        .collect()
 }
 
-fn fold_latin_char(ch: char) -> Option<&'static str> {
-    match ch {
-        'œ' => Some("oe"),
-        'æ' => Some("ae"),
-        'ß' => Some("ss"),
-        'ø' => Some("o"),
-        'ł' => Some("l"),
-        'đ' => Some("d"),
-        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => Some("a"),
-        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => Some("c"),
-        'ď' => Some("d"),
-        'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => Some("e"),
-        'ĝ' | 'ğ' | 'ġ' | 'ģ' => Some("g"),
-        'ĥ' | 'ħ' => Some("h"),
-        'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => Some("i"),
-        'ĵ' => Some("j"),
-        'ķ' => Some("k"),
-        'ĺ' | 'ļ' | 'ľ' | 'ŀ' => Some("l"),
-        'ñ' | 'ń' | 'ņ' | 'ň' | 'ŉ' => Some("n"),
-        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ō' | 'ŏ' | 'ő' => Some("o"),
-        'ŕ' | 'ŗ' | 'ř' => Some("r"),
-        'ś' | 'ŝ' | 'ş' | 'š' | 'ſ' => Some("s"),
-        'ţ' | 'ť' | 'ŧ' => Some("t"),
-        'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => Some("u"),
-        'ŵ' => Some("w"),
-        'ý' | 'ÿ' | 'ŷ' => Some("y"),
-        'ź' | 'ż' | 'ž' => Some("z"),
-        _ => None,
-    }
-}
-
-/// ASCII-fold a normalized token (European ligatures and Latin diacritics).
+/// Expand the Python runtime's ligatures, then strip nonspacing marks after NFKD.
 pub fn fold_token(token: &str) -> String {
     if token.is_ascii() {
         return token.to_string();
     }
-    let mut out = String::with_capacity(token.len());
+    let mut expanded = String::with_capacity(token.len());
     for ch in token.chars() {
-        if is_combining_mark(ch) {
-            continue;
-        }
-        if let Some(mapped) = fold_latin_char(ch) {
-            out.push_str(mapped);
-        } else {
-            out.push(ch);
+        match ch {
+            'œ' => expanded.push_str("oe"),
+            'æ' => expanded.push_str("ae"),
+            'ß' => expanded.push_str("ss"),
+            'ø' => expanded.push('o'),
+            'ł' => expanded.push('l'),
+            'đ' => expanded.push('d'),
+            _ => expanded.push(ch),
         }
     }
-    out
+    expanded
+        .nfkd()
+        .filter(|&ch| get_general_category(ch) != GeneralCategory::NonspacingMark)
+        .collect()
 }
 
 /// Tokenize text while preserving repetitions, order, and identifier boundaries
 /// (e.g., `AB‑4821` -> `ab-4821`, `ORA-01555` -> `ora-01555`).
 pub fn tokenize(text: &str) -> Vec<String> {
-    let normalized = normalize(text);
-    let chars: Vec<char> = normalized.chars().collect();
+    tokenize_normalized(normalize(text).chars())
+}
+
+fn tokenize_normalized(input: impl Iterator<Item = char>) -> Vec<String> {
+    let chars: Vec<char> = input.collect();
     let n = chars.len();
     let mut tokens = Vec::new();
     let mut i = 0;
@@ -167,16 +152,18 @@ pub fn tokenize(text: &str) -> Vec<String> {
     tokens
 }
 
-/// Return a compact, sorted, space-separated string of ASCII-folded forms for
-/// accented or ligature tokens only.
+/// Return a sorted, space-separated list of folded forms for non-ASCII tokens.
 ///
-/// Pure ASCII/English content returns `""` (zero RAM overhead on chunk nodes).
+/// ASCII content returns `""`. Some scripts remain non-ASCII after folding.
 pub fn folded_terms(text: &str) -> String {
     if text.is_empty() || text.is_ascii() {
         return String::new();
     }
+    // Tantivy lowercases indexed terms. Full query case folding would
+    // lose the non-ASCII signal in Straße before we can index "strasse".
+    let lower = text.nfkc().collect::<String>().to_lowercase();
     let mut folded = BTreeSet::new();
-    for tok in tokenize(text) {
+    for tok in tokenize_normalized(lower.chars().map(normalize_dash)) {
         if !tok.is_ascii() {
             let f = fold_token(&tok);
             if !f.is_empty() {
@@ -212,13 +199,12 @@ fn is_safe_tantivy_term(token: &str) -> bool {
 fn is_safe_tantivy_phrase(token: &str) -> bool {
     !token.is_empty()
         && token.chars().all(|c| {
-            is_safe_tantivy_letter(c)
-                || matches!(c, '.' | '_' | '/' | '@' | '+' | '#' | '-')
+            is_safe_tantivy_letter(c) || matches!(c, '.' | '_' | '/' | '@' | '+' | '#' | '-')
         })
 }
 
-/// Compile arbitrary user text into a safe, injection-proof Memgraph Tantivy
-/// query targeting `data.content` and `data.folded_terms`.
+/// Compile validated tokens into a Memgraph Tantivy query targeting
+/// `data.content` and `data.folded_terms`.
 pub fn compile_tantivy_query(query: &str, max_terms: usize) -> CompiledQuery {
     let mut seen = HashSet::new();
     let mut clauses = Vec::new();
@@ -285,6 +271,34 @@ mod tests {
     }
 
     #[test]
+    fn fullwidth_reference_is_recovered_before_tantivy_validation() {
+        let compiled = compile_tantivy_query("ＡＢ-４８２１ AB‑4821", 24);
+        assert_eq!(compiled.terms, ["ab-4821"]);
+        assert_eq!(compiled.query, "data.content:\"ab-4821\"");
+        assert!(compiled.identifiers.contains("ab-4821"));
+        assert_eq!(folded_terms("ＡＢ-４８２１"), "");
+        assert_eq!(compile_tantivy_query("ＡＢ-４８２１", 24), compiled);
+    }
+
+    #[test]
+    fn casefold_query_but_lowercase_before_index_folding() {
+        assert_eq!(normalize("Straße"), "strasse");
+        assert_eq!(folded_terms("Straße"), "strasse");
+        assert_eq!(folded_terms("STRASSE"), "");
+        assert_eq!(tokenize("Straße STRASSE"), ["strasse", "strasse"]);
+    }
+
+    #[test]
+    fn combining_marks_recompose_before_tokenization() {
+        assert_eq!(tokenize("Cafe\u{301}"), ["café"]);
+        assert_eq!(folded_terms("Cafe\u{301}"), "cafe");
+        assert_eq!(
+            compile_tantivy_query("Cafe\u{301}", 24),
+            compile_tantivy_query("Café", 24)
+        );
+    }
+
+    #[test]
     fn french_diacritics_and_european_ligatures_fold_compactly() {
         let got = folded_terms("Procédure d'évolution réseau, œuvre, Straße, Ægir, Łódź");
         assert_eq!(got, "aegir evolution lodz oeuvre procedure reseau strasse");
@@ -293,7 +307,10 @@ mod tests {
     #[test]
     fn tokenize_preserves_reference_codes_and_normalizes_unicode_dashes() {
         let toks = tokenize("Ticket AB\u{2011}4821 and error ORA\u{2013}01555 (v1.2.5)!");
-        assert_eq!(toks, vec!["ticket", "ab-4821", "and", "error", "ora-01555", "v1.2.5"]);
+        assert_eq!(
+            toks,
+            vec!["ticket", "ab-4821", "and", "error", "ora-01555", "v1.2.5"]
+        );
     }
 
     #[test]
@@ -305,16 +322,12 @@ mod tests {
         assert!(compiled.identifiers.contains("ab-4821"));
         assert!(!compiled.identifiers.contains("http/500"));
         assert!(compiled.query.contains("data.content:\"ab-4821\""));
-        assert!(
-            compiled
-                .query
-                .contains("(data.content:procédure OR data.folded_terms:procedure)")
-        );
-        assert!(
-            compiled
-                .query
-                .contains("(data.content:révision OR data.folded_terms:revision)")
-        );
+        assert!(compiled
+            .query
+            .contains("(data.content:procédure OR data.folded_terms:procedure)"));
+        assert!(compiled
+            .query
+            .contains("(data.content:révision OR data.folded_terms:revision)"));
         assert!(!compiled.query.contains("bad:syntax"));
         assert!(!compiled.query.contains("http/500"));
     }

@@ -80,8 +80,9 @@ def live_check():
                     "Atlas uses a battery.", document_id="atlas", allocation="now"
                 )
                 assert result["facts"] == 1, result
-                hits = sdk.retrieve("Atlas", strategy="deep")
+                hits = sdk.retrieve("Atlas", strategy="deep", include_trace=True)
                 assert hits["sources"][0]["generation"] == result["generation"]
+                assert hits["trace"][0]["rrf_rank"] == 1
                 assert sdk.delete_document("atlas")["physically_deleted"]
         finally:
             provider.shutdown()

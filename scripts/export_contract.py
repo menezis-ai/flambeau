@@ -41,6 +41,15 @@ def examples():
     search_meta = meta.model_copy(
         update={"latency_ms": c.Latency(total=5, embedding=2, search=3, llm=0)}
     )
+    request = c.RetrieveBody(
+        query="Atlas", folder="ops", scope=c.ScopeBody(docs=["atlas"])
+    ).model_dump(exclude={"include_trace"})
+    hits = c.RetrieveResult(
+        passages=[c.Passage(n=1, text=text)],
+        sources=[source],
+        doc_generations={"atlas": "g1"},
+        meta=search_meta,
+    ).model_dump(exclude_unset=True)
     return {
         "version": __version__,
         "note": "Illustrative values. Send the request object only.",
@@ -61,21 +70,29 @@ def examples():
             ),
         },
         "retrieve": {
-            "request": c.RetrieveBody(
-                query="Atlas", folder="ops", scope=c.ScopeBody(docs=["atlas"])
-            ),
-            "result": c.RetrieveResult(
-                passages=[c.Passage(n=1, text=text)],
-                sources=[source],
-                doc_generations={"atlas": "g1"},
-                meta=search_meta,
+            "request": request,
+            "result": hits,
+            "trace_request": c.RetrieveBody(**request, include_trace=True),
+            "trace_result": c.RetrieveResult(
+                **hits,
+                trace=[
+                    c.PassageTrace(
+                        n=1,
+                        dense_rank=1,
+                        lexical_rank=1,
+                        rrf_rank=1,
+                        rrf_score=2 / 11,
+                        matched_identifiers=[],
+                        selected_by="fast",
+                    )
+                ],
             ),
             "empty": c.RetrieveResult(
                 passages=[],
                 sources=[],
                 doc_generations={},
                 meta=search_meta.model_copy(update={"context_tokens": 0}),
-            ),
+            ).model_dump(exclude_unset=True),
         },
         "answer": {
             "request": c.AnswerBody(query="What powers Atlas?", folder="ops"),

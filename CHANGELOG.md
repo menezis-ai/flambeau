@@ -1,5 +1,39 @@
 # Changelog
 
+## 1.2.0 — 2027-01-02
+
+### Retrieval
+
+- Graph expansion keeps the RRF winner and the highest-ranked passage on
+  the initial page containing each exact normalized query identifier. This
+  includes dense-only matches. A full page can admit fewer graph passages,
+  even zero. The change also applies to the evidence used by `answer`.
+- Request `include_trace: true` on `POST /v2/retrieve` or pass
+  `include_trace=True` to the Python SDK or runtime. The optional `trace`
+  list explains each selected passage's dense, lexical and fusion ranks,
+  fusion score, identifier bonus and final selection stage. Join by `n`.
+  The default response keeps its previous shape. Omit the option when
+  talking to a 1.1 server. The answer endpoint does not accept it.
+
+### Agents
+
+- [`flambeau mcp`](docs/mcp.md) exposes the read-only `retrieve` and
+  `answer` tools over stdio. Configure `FLAMBEAU_BASE_URL` and
+  `FLAMBEAU_MCP_FOLDER` in the host. A protected service also requires
+  `FLAMBEAU_API_KEY`. The standard Python installation includes the MCP
+  SDK. If you pin dependencies, check your environment before upgrading.
+  MCP 2.4.1 requires Pydantic 2.12 or later on Python 3.12 and 3.13.
+  The adapter needs an existing HTTP service and enforces a fixed
+  folder. Keep authorization at the gateway.
+
+### Rust lexical primitives
+
+- Fixed Unicode compatibility forms, decomposed accents and full case
+  folding. CI compares the Rust crate with Python before building the wheel.
+  The separately versioned Rust crate now uses Unicode libraries. Regenerate
+  persisted folded terms produced by older Rust versions when upgrading.
+  Python indexing and the Memgraph v9 schema are unchanged.
+
 ## 1.1.0 — 2026-12-30
 
 Flambeau 1.1.0 adds atomic document publication, scoped retrieval and typed

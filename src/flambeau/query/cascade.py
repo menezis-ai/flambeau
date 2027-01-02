@@ -114,6 +114,8 @@ def fuse_rrf(
     dense: list[dict[str, Any]],
     lexical: list[dict[str, Any]],
     identifiers: set[str],
+    *,
+    include_scores: bool = False,
 ) -> list[dict[str, Any]]:
     rows: dict[str, dict[str, Any]] = {}
     ranks: dict[str, float] = {}
@@ -126,7 +128,7 @@ def fuse_rrf(
         ranks[row["id"]] = ranks.get(row["id"], 0.0) + len(
             identifiers.intersection(row.get("matched_terms") or ())
         )
-    return [
+    fused = [
         {
             "chunk_id": key,
             "doc_id": rows[key].get("doc_id") or rows[key].get("full_doc_id"),
@@ -136,6 +138,42 @@ def fuse_rrf(
         }
         for key in sorted(rows, key=lambda k: ranks[k], reverse=True)
     ]
+    if include_scores:
+        for row in fused:
+            row["rrf_score"] = ranks[row["chunk_id"]]
+    return fused
+
+
+def passage_trace(
+    selected: list[dict[str, Any]],
+    fused: list[dict[str, Any]],
+    dense: list[dict[str, Any]],
+    lexical: list[dict[str, Any]],
+    identifiers: set[str],
+    top_k: int,
+) -> list[dict[str, Any]]:
+    """Explain revalidated evidence only. Graph hits may be below the RRF cut."""
+    dense_ranks = {r["id"]: i for i, r in enumerate(dense, 1)}
+    lexical_ranks = {r["id"]: i for i, r in enumerate(lexical, 1)}
+    rrf_ranks = {r["chunk_id"]: i for i, r in enumerate(fused, 1)}
+    trace = []
+    for n, row in enumerate(selected, 1):
+        key = row["chunk_id"]
+        lex = lexical_ranks.get(key)
+        rank = rrf_ranks.get(key)
+        terms = lexical[lex - 1].get("matched_terms") if lex else None
+        trace.append(
+            {
+                "n": n,
+                "dense_rank": dense_ranks.get(key),
+                "lexical_rank": lex,
+                "rrf_rank": rank,
+                "rrf_score": fused[rank - 1]["rrf_score"] if rank else None,
+                "matched_identifiers": sorted(identifiers.intersection(terms or ())),
+                "selected_by": "fast" if rank and rank <= top_k else "graph",
+            }
+        )
+    return trace
 
 
 def augment_with_graph(
@@ -143,8 +181,9 @@ def augment_with_graph(
     graph_chunks: list[dict[str, Any]],
     *,
     top_k: int | None = None,
+    identifiers: set[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Keep the RRF winner and reserve up to a third of a full page for new evidence."""
+    """Reserve graph slots without losing the winner or a query reference."""
     seen: set[str] = set()
 
     def novel(rows):
@@ -159,4 +198,29 @@ def augment_with_graph(
         return fast + graph
     available = max(top_k - len(fast), max(1, top_k // 3) if top_k > 1 else 0)
     graph = graph[:available]
-    return fast[: top_k - len(graph)] + graph
+    keep = top_k - len(graph)
+    if not identifiers or keep >= len(fast):
+        return fast[:keep] + graph
+
+    # Protect the first occurrence of each reference, including dense-only
+    # hits without matched_terms. Exact normalized tokens avoid A-1 vs A-10.
+    missing = identifiers.copy()
+    protected = {0}
+    for i, row in enumerate(fast):
+        found = missing.intersection(tokenize(row["content"]))
+        if found:
+            protected.add(i)
+            missing.difference_update(found)
+            if not missing:
+                break
+
+    # Drop lowest-ranked replaceable rows first. A fully protected page
+    # can leave fewer graph slots than the nominal quota.
+    drop = set()
+    for i in reversed(range(len(fast))):
+        if i not in protected:
+            drop.add(i)
+            if len(fast) - len(drop) == keep:
+                break
+    retained = [row for i, row in enumerate(fast) if i not in drop]
+    return retained + graph[: top_k - len(retained)]

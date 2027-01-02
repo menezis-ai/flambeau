@@ -345,6 +345,7 @@ class FlambeauRuntime:
         strategy: str = "auto",
         top_k: int = 8,
         filters: RetrievalFilters | None = None,
+        include_trace: bool = False,
     ) -> dict[str, Any]:
         """Rank eligible chunks and optional graph evidence in one read snapshot."""
         start = perf_counter()
@@ -352,6 +353,8 @@ class FlambeauRuntime:
         q_clean = query.strip()
         if not q_clean or strategy not in ("auto", "fast", "deep"):
             raise ValueError("Invalid query or strategy")
+        if not isinstance(include_trace, bool):
+            raise ValueError("include_trace must be a boolean")
         if (
             isinstance(top_k, bool)
             or not isinstance(top_k, int)
@@ -389,7 +392,7 @@ class FlambeauRuntime:
                 tx=tx,
             )
             ids = cascade.extract_identifiers(tokenize(q_clean))
-            fused = cascade.fuse_rrf(dense, lexical, ids)
+            fused = cascade.fuse_rrf(dense, lexical, ids, include_scores=include_trace)
             if stats["folder_chunks"] and (
                 strategy == "deep"
                 or (
@@ -411,7 +414,9 @@ class FlambeauRuntime:
         selected = fused[:top_k]
         if graph_chunks:
             baseline = {row["chunk_id"] for row in selected}
-            selected = cascade.augment_with_graph(selected, graph_chunks, top_k=top_k)
+            selected = cascade.augment_with_graph(
+                selected, graph_chunks, top_k=top_k, identifiers=ids
+            )
             graph["passages_added"] = sum(
                 row["chunk_id"] not in baseline for row in selected
             )
@@ -431,10 +436,12 @@ class FlambeauRuntime:
         doc_gens = {row["doc_id"]: row["gen"] for row in selected if row.get("doc_id")}
         if not await self._revalidate_scope(fld, doc_gens, filters):
             raise RuntimeError("conflict: evidence changed during retrieval")
+        if include_trace:
+            trace = cascade.passage_trace(selected, fused, dense, lexical, ids, top_k)
         ctx_json = json.dumps(passages, ensure_ascii=False)
         tokens = len(self.tokenizer.encode(ctx_json)) if passages else 0
         t_end = perf_counter()
-        return {
+        result = {
             "passages": passages,
             "sources": sources,
             "doc_generations": doc_gens,
@@ -453,6 +460,9 @@ class FlambeauRuntime:
             },
             "stats": stats,
         }
+        if include_trace:
+            result["trace"] = trace
+        return result
 
     async def _revalidate_scope(
         self, folder: str, doc_gens: dict[str, str], filters: RetrievalFilters

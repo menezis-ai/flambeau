@@ -9,7 +9,8 @@ decisions and the release checklist.
 
 - The HTTP path runs through `src/flambeau/server.py`, `contracts.py` and
   `runtime.py`. The SDK lives in `client.py`. The installed package version
-  comes from `pyproject.toml`. Reinstall after metadata changes.
+  comes from `pyproject.toml`. Read-only MCP tools live in `mcp.py` and use
+  the HTTP SDK. Keep folder selection under host control. Reinstall after metadata changes.
 - For `auto`, `fast` or `deep`, start at `FlambeauRuntime.retrieve`, then
   `query/cascade.py`, `storage/filters.py` and `storage/unified.py`.
   `query/native.py` is a separate optional engine.
@@ -31,6 +32,9 @@ ruff check src tests scripts examples
 black --check src tests scripts examples
 python scripts/export_contract.py --check
 ```
+
+After lexical changes run `python scripts/check_rust_parity.py` with Cargo
+available. Exercise the stdio adapter with `python -m pytest -q tests/test_mcp.py`.
 
 Use a disposable Memgraph instance for `python examples/local.py` and
 `python -m pytest -q -m integration`. Set `MEMGRAPH_URI` explicitly. The

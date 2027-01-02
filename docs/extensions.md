@@ -1,4 +1,4 @@
-# Extension guide · 1.1.0
+# Extension guide · 1.2.0
 
 Use an explicit `PluginRegistry` for embedded Python, a custom FastAPI application or standalone file parsing. The standard `flambeau serve` and `flambeau migrate` commands start with an empty registry. Add `--discover-plugins` to each command that should load trusted `flambeau.plugins` entry points. Install and review the same extensions in each environment.
 

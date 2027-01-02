@@ -3,9 +3,9 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/menezis-ai/flambeau/blob/main/LICENSE)
 [![Website](https://img.shields.io/badge/site-flambeau.dev-f97316)](https://flambeau.dev)
 
-Zero-dependency Rust primitives for [**Flambeau**](https://flambeau.dev) — the headless, Apache-2.0 **document-owned knowledge graph** and hybrid retrieval engine on Memgraph.
+Standalone Rust primitives for [**Flambeau**](https://flambeau.dev), a document-owned knowledge graph and hybrid retrieval engine on Memgraph. Rust 1.75 or later is required.
 
-> **Early preview (`0.0.1`):** This crate ships the first native Rust building blocks of Flambeau (Unicode dash normalization, European diacritic/ligature folding for compact `folded_terms`, identifier-preserving tokenization, and injection-proof Tantivy query compilation for Memgraph 3.12+). The full production runtime and HTTP server currently ship in Python ([`pip install flambeau`](https://pypi.org/project/flambeau/) / `brew install menezis-ai/tap/flambeau`), and additional engine internals will migrate into this crate in upcoming `0.x` releases.
+This preview crate normalizes text, preserves identifiers during tokenization and compiles field-qualified Tantivy queries for Memgraph 3.12+. The full runtime and HTTP server ship in Python ([`pip install flambeau`](https://pypi.org/project/flambeau/) or `brew install menezis-ai/tap/flambeau`). Rust releases are versioned separately.
 
 ## Usage
 
@@ -24,6 +24,14 @@ assert!(compiled.identifiers.contains("ab-4821"));
 assert!(compiled.query.contains("data.content:\"ab-4821\""));
 assert!(compiled.query.contains("data.folded_terms:procedure"));
 ```
+
+## Unicode behavior and parity checks
+
+Queries go through NFKC, full Unicode case folding and dash normalization. For example, `ＡＢ-４８２１` becomes `ab-4821` and `Straße` becomes `strasse`. Indexing uses lowercase before selecting non-ASCII terms, so `Straße` still contributes `strasse` to `folded_terms`. If you persist folded terms computed with an earlier Rust implementation, regenerate them when upgrading. Python indexing is unchanged.
+
+From the repository root, run `python scripts/check_rust_parity.py` with Python 3.12 or 3.13 and Cargo. The CI check compares normalization, tokens, folding, query text, terms and identifier sets against the Python source. It covers composed and decomposed accents, compatibility forms, multilingual text, punctuation, query limits and every code point from U+00C0 through U+024F. Python and the Rust dependencies can use different Unicode table versions. Results for newly assigned characters outside this corpus can differ.
+
+The crate uses pure Rust libraries for [normalization](https://crates.io/crates/unicode-normalization) (MIT or Apache-2.0, plus Unicode-3.0), [case folding](https://crates.io/crates/caseless) (MIT) and [general categories](https://crates.io/crates/unicode-general-category) (Apache-2.0). The differential test driver uses `serde_json` as a development dependency. Using the library requires no Python runtime.
 
 ## Links
 

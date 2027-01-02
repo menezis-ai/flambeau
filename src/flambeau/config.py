@@ -293,6 +293,19 @@ def validate_identifier(value: str, name: str = "identifier") -> str:
     return value
 
 
+def service_api_key() -> str | None:
+    """Read the optional service key with the same header rules on both ends."""
+    key = os.getenv("FLAMBEAU_API_KEY")
+    if key is not None and (
+        not key.strip()
+        or not key.isascii()
+        or not key.isprintable()
+        or key != key.strip()
+    ):
+        raise ValueError("FLAMBEAU_API_KEY must be a non-empty ASCII header value")
+    return key
+
+
 def resolve_workspace() -> str:
     raw = (
         os.getenv("FLAMBEAU_WORKSPACE")

@@ -105,6 +105,11 @@ async def check():
             rt.retrieve.return_value = search[case]
             result = await expect(retrieve, 200, models.RetrieveResult, body=query)
             assert result.to_dict() == search[case]
+        traced = models.RetrieveBody.from_dict(search["trace_request"])
+        rt.retrieve.return_value = search["trace_result"]
+        result = await expect(retrieve, 200, models.RetrieveResult, body=traced)
+        assert rt.retrieve.await_args.kwargs["include_trace"] is True
+        assert result.to_dict() == search["trace_result"]
         await expect(
             retrieve,
             422,

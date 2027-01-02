@@ -67,7 +67,7 @@ class ScopeBody(BaseModel):
         return None if selected.is_empty else selected
 
 
-class RetrieveBody(BaseModel):
+class _QueryBody(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     query: str = Field(min_length=1, max_length=4096, pattern=r"\S")
     folder: Folder | None = None
@@ -79,7 +79,14 @@ class RetrieveBody(BaseModel):
     scope: ScopeBody = Field(default_factory=ScopeBody)
 
 
-class AnswerBody(RetrieveBody):
+class RetrieveBody(_QueryBody):
+    include_trace: StrictBool = Field(
+        default=False,
+        description="Explain the final passages in a separate trace list joined by n.",
+    )
+
+
+class AnswerBody(_QueryBody):
     stream: StrictBool = Field(
         default=False,
         description="Buffer before sending NDJSON. Require a terminal done event.",
@@ -180,11 +187,32 @@ class QueryMeta(BaseModel):
     graph: GraphStats
 
 
+class PassageTrace(BaseModel):
+    """One selected passage. Ranks start at 1 and missing ranks are null."""
+
+    n: int = Field(ge=1)
+    dense_rank: int | None = Field(ge=1)
+    lexical_rank: int | None = Field(ge=1)
+    rrf_rank: int | None = Field(ge=1, description="Rank before graph augmentation.")
+    rrf_score: float | None = Field(
+        description="Sum of reciprocal ranks (offset 10) and the identifier bonus."
+    )
+    matched_identifiers: list[str] = Field(
+        description="Normalized query identifiers credited by the lexical branch."
+    )
+    selected_by: Literal["fast", "graph"] = Field(
+        description="Stage that admitted this passage to the final page."
+    )
+
+
 class RetrieveResult(BaseModel):
     passages: list[Passage]
     sources: list[Source]
     doc_generations: dict[str, str]
     meta: QueryMeta
+    trace: list[PassageTrace] | None = Field(
+        default=None, description="Omitted unless requested. Join to passages by n."
+    )
 
 
 class AnswerResult(BaseModel):

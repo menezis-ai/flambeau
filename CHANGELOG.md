@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.2.1 — 2027-01-02
+
+- Fixed graph topology reads across legacy, v9 and mixed document sets.
+  Migration now computes missing entity and relation norms from stored
+  embeddings, preserving explicit zeroes ([#2](https://github.com/menezis-ai/flambeau/issues/2)).
+- Both preview and apply now block legacy cleanup when published chunks
+  are incomplete or graph metadata cannot account for the migrated facts.
+  Run a fresh preview before applying cleanup. See the
+  [recovery guide](docs/operations.md#preview-and-apply-legacy-cleanup)
+  ([#5](https://github.com/menezis-ai/flambeau/issues/5)).
+- Added regression coverage for concurrent publication during hybrid
+  retrieval and for HTTP 503 responses on index or Bolt failures
+  ([#4](https://github.com/menezis-ai/flambeau/issues/4)).
+
+The HTTP contract and core schema v9 are unchanged. If a v8 migration
+stopped on a missing norm, resume the pending migration before cleanup.
+
 ## 1.2.0 — 2027-01-02
 
 ### Retrieval

@@ -87,10 +87,11 @@ requests through `client.py`. An embedded application can call
 | Read-only MCP tools and stdio | `cli.py` → `mcp.py` → `client.py` | `test_mcp.py` |
 | HTTP request, response or NDJSON event | `server.py` → `contracts.py` → `runtime.py`, with client decoding in `client.py` | `test_http_contract.py`, `test_flambeau_unit.py` |
 | Ingest, re-ingest or bound model calls | `runtime.py::ingest_text` → `ingest/chunking.py`, `ingest/extraction.py`, `lifecycle/jobs.py::publish_inline`, `storage/unified.py` | `test_publication.py`, `test_ingest_pipeline.py`, `test_flambeau_integration.py` |
-| Rank passages, change strategies or restrict visibility | `runtime.py::retrieve` → `storage/filters.py::DocumentScope`, `storage/unified.py`, `query/cascade.py` | `test_passage_selection.py`, `test_lexical_and_cascade.py`, `test_memgraph_integration.py` |
+| Rank passages, change strategies or restrict visibility | `runtime.py::retrieve` → `storage/filters.py::DocumentScope`, `storage/unified.py`, `query/cascade.py` | `test_passage_selection.py`, `test_lexical_and_cascade.py`, `test_snapshot_consistency.py`, `test_memgraph_integration.py` |
 | Validate citations or handle revoked evidence | `runtime.py::answer`, `runtime.py::_revalidate_scope`, then response handling in `server.py` | `test_http_contract.py`, `test_memgraph_integration.py` |
 | Remove a membership or delete a document | `runtime.py::delete_documents` → `lifecycle/deletion.py::remove_many` → `spi.py` | `test_flambeau_integration.py`, `test_schema_migrations.py` |
-| Add trusted extensions or migrate a workspace | `cli.py`, `spi.py`, `schema/identity.py`, `schema/runner.py`, `schema/purge.py` | `test_spi_and_config.py`, `test_schema_migrations.py` |
+| Add trusted extensions or migrate a workspace | `cli.py`, `spi.py`, `schema/identity.py`, `schema/runner.py` | `test_spi_and_config.py`, `test_schema_migrations.py` |
+| Migrate graph facts or verify legacy cleanup | `schema/runner.py`, `storage/unified.py`, `storage/source_graph_index.py`, `schema/purge.py` | `test_facts_regression.py`, `test_purge_safety.py`, `test_schema_migrations.py` |
 | Adjust settings, connection pools or write retries | `config.py`, `db/pool.py`, `db/retry.py`, `lifecycle/jobs.py` | `test_db_and_lifecycle.py`, `test_spi_and_config.py` |
 
 For example, the HTTP strategies are `fast`, `deep` and `auto`. The runtime
@@ -136,7 +137,7 @@ After a public change, update the models, HTTP and SDK tests, working
 examples, [HTTP guide](docs/http.md), [README](README.md) and
 [agent reference](llms.txt). Generate the contract from the installed
 checkout and review the diff. The outputs include `docs/contract.json`,
-`docs/openapi-1.2.0.json` and `docs/examples-1.2.0.json` for this
+`docs/openapi-1.2.1.json` and `docs/examples-1.2.1.json` for this
 release. Use the filenames matching the target release.
 
 ```sh

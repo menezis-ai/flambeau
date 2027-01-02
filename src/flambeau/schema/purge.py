@@ -41,6 +41,103 @@ async def storage_memory(ctx: runner.MigrationContext) -> dict[str, int | None]:
     }
 
 
+async def _load_legacy_evidence(
+    ctx: runner.MigrationContext, docs: list[dict[str, Any]], counts: dict[str, int]
+) -> None:
+    """Fetch only the legacy evidence needed by this page of published documents."""
+    ws = ctx.workspace
+    by_id = {doc["id"]: doc for doc in docs}
+    for doc in docs:
+        doc["external"] = []
+        doc["has_legacy_vectors"] = False
+        doc["marker_counts"] = []
+
+    # A missing v9 vector is intentional only if a unique legacy copy of
+    # that same chunk also stored its vector outside Memgraph.
+    candidates = [
+        doc["id"] for doc in docs if not doc["chunk_ids"] or doc["unembedded"]
+    ]
+    if candidates and counts[f"Vec_{ws}_chunks"]:
+        rows = await ctx.read(
+            f"MATCH (v:`Vec_{ws}_chunks`) WHERE v.full_doc_id IN $ids "
+            "RETURN v.full_doc_id AS doc_id, v.id AS id, count(v) AS copies, "
+            "count(v.embedding) AS vectors, head(collect(v.__native_generation)) AS gen",
+            ids=candidates,
+        )
+        for row in rows:
+            doc = by_id[row["doc_id"]]
+            doc["has_legacy_vectors"] = True
+            if (
+                row["id"] is not None
+                and row["copies"] == 1
+                and not row["vectors"]
+                and (doc["gen"] is None or row["gen"] in (None, doc["gen"]))
+            ):
+                doc["external"].append(row["id"])
+
+    # Older graphless documents may have neither a deferral flag nor metadata.
+    unknown = {
+        doc["id"]
+        for doc in docs
+        if doc["deferred"] is None
+        and doc["facts_gen"] is None
+        and doc["facts_count"] is None
+    }
+    if counts[f"SourceGraphIndex_{ws}"]:
+        rows = await ctx.read(
+            f"MATCH (m:`SourceGraphIndex_{ws}`) WHERE m.id IN $ids "
+            "RETURN m.id AS id, m.gen AS gen, m.facts AS facts",
+            ids=list(by_id),
+        )
+        for row in rows:
+            doc = by_id[row["id"]]
+            unknown.discard(row["id"])
+            if row["gen"] == doc["facts_gen"] and row["facts"] is not None:
+                doc["marker_counts"].append(int(row["facts"]))
+
+    for label, key in (
+        (f"SourceGraphFact_{ws}", "doc_id"),
+        (f"KV_{ws}_source_graph", "id"),
+    ):
+        if unknown and counts[label]:
+            for row in await ctx.read(
+                f"MATCH (n:`{label}`) WHERE n.{key} IN $ids RETURN DISTINCT n.{key} AS id",
+                ids=list(unknown),
+            ):
+                unknown.discard(row["id"])
+    for doc in docs:
+        doc["graphless"] = doc["id"] in unknown
+
+
+def _chunks_complete(doc: dict[str, Any], *, legacy_present: bool) -> bool:
+    """Verify identity, multiplicity and usable data in the published generation."""
+    expected = runner.legacy_chunk_ids(doc["chunks"])
+    published = set(doc["chunk_ids"])
+    if doc["copies"] != len(published) or doc["contents"] != doc["copies"]:
+        return False
+    if expected is not None and published != expected:
+        return False
+    if doc["expected_count"] is not None and len(published) != int(
+        doc["expected_count"]
+    ):
+        return False
+    if not published and doc["has_legacy_vectors"]:
+        return False
+    # A completed purge has no remaining legacy evidence or data to lose.
+    return not legacy_present or set(doc["unembedded"]).issubset(doc["external"])
+
+
+def _facts_complete(doc: dict[str, Any]) -> bool:
+    if doc["deferred"] or doc["graphless"]:
+        return True
+    if doc["facts_gen"] is None or doc["facts_count"] is None:
+        return False
+    facts = doc["ent_n"] + doc["rel_n"]
+    return facts == int(doc["facts_count"]) and all(
+        count == facts for count in doc["marker_counts"]
+    )
+
+
 async def _plan(ctx: runner.MigrationContext) -> dict[str, Any]:
     ws = ctx.workspace
     state = await runner.read_state(ws)
@@ -69,38 +166,6 @@ async def _plan(ctx: runner.MigrationContext) -> dict[str, Any]:
         if row["n"]:
             blocked[key] = int(row["n"])
 
-    after = ""
-    while True:
-        docs = await ctx.read(
-            f"MATCH (d:`DocStatus_{ws}`) WHERE d.id > $after AND d.status = 'processed' "
-            "WITH d ORDER BY d.id LIMIT 128 "
-            f"OPTIONAL MATCH (c:`{clabel}` {{doc_id: d.id}}) "
-            "WHERE c.gen = coalesce(d.__native_generation, 'legacy-v8') "
-            "WITH d, collect(c.id) AS chunk_ids "
-            f"OPTIONAL MATCH (e:`{elabel}` {{doc_id: d.id, gen: d.facts_gen}}) "
-            "WITH d, chunk_ids, count(e) AS ent_n "
-            f"OPTIONAL MATCH (r:`{rlabel}` {{doc_id: d.id, gen: d.facts_gen}}) "
-            "RETURN d.id AS id, d.chunks_list AS chunks, d.__graph_deferred AS deferred, "
-            "d.chunks_count AS expected_count, d.facts_count AS facts_count, "
-            "chunk_ids, ent_n, count(r) AS rel_n ORDER BY id",
-            after=after,
-        )
-        if not docs:
-            break
-        after = docs[-1]["id"]
-        for doc in docs:
-            doc["chunk_ids"].sort()
-            digest.update(json.dumps(doc, sort_keys=True, default=str).encode())
-            expected = runner.legacy_chunk_ids(doc["chunks"])
-            if (expected is not None and set(doc["chunk_ids"]) != expected) or (
-                doc["expected_count"] is not None
-                and len(doc["chunk_ids"]) != int(doc["expected_count"])
-            ):
-                blocked["missing_v9_chunks"] = blocked.get("missing_v9_chunks", 0) + 1
-            if not doc["deferred"] and doc["facts_count"] is not None:
-                if (doc["ent_n"] + doc["rel_n"]) != int(doc["facts_count"]):
-                    blocked["missing_v9_facts"] = blocked.get("missing_v9_facts", 0) + 1
-
     counts: dict[str, int] = {}
     for label in legacy_store_targets(ws):
         (row,) = await ctx.read(
@@ -108,6 +173,39 @@ async def _plan(ctx: runner.MigrationContext) -> dict[str, Any]:
         )
         counts[label] = int(row["n"])
         digest.update(str(row["sig"]).encode())
+
+    legacy_present = any(counts.values())
+    after = ""
+    while True:
+        docs = await ctx.read(
+            f"MATCH (d:`DocStatus_{ws}`) WHERE d.id > $after AND d.status = 'processed' "
+            "WITH d ORDER BY d.id LIMIT 128 "
+            f"OPTIONAL MATCH (c:`{clabel}` {{doc_id: d.id}}) "
+            "WHERE c.gen = coalesce(d.__native_generation, 'legacy-v8') "
+            "WITH d, collect(c.id) AS chunk_ids, count(c) AS copies, "
+            "count(c.content) AS contents, "
+            "collect(CASE WHEN coalesce(size(c.embedding), 0) = 0 THEN c.id END) AS unembedded "
+            f"OPTIONAL MATCH (e:`{elabel}` {{doc_id: d.id, gen: d.facts_gen}}) "
+            "WITH d, chunk_ids, copies, contents, unembedded, count(e) AS ent_n "
+            f"OPTIONAL MATCH (r:`{rlabel}` {{doc_id: d.id, gen: d.facts_gen}}) "
+            "RETURN d.id AS id, d.chunks_list AS chunks, d.__graph_deferred AS deferred, "
+            "d.__native_generation AS gen, d.facts_gen AS facts_gen, "
+            "d.chunks_count AS expected_count, d.facts_count AS facts_count, "
+            "chunk_ids, copies, contents, unembedded, ent_n, count(r) AS rel_n ORDER BY id",
+            after=after,
+        )
+        if not docs:
+            break
+        after = docs[-1]["id"]
+        await _load_legacy_evidence(ctx, docs, counts)
+        for doc in docs:
+            for key in ("chunk_ids", "unembedded", "external", "marker_counts"):
+                doc[key].sort()
+            digest.update(json.dumps(doc, sort_keys=True, default=str).encode())
+            if not _chunks_complete(doc, legacy_present=legacy_present):
+                blocked["missing_v9_chunks"] = blocked.get("missing_v9_chunks", 0) + 1
+            if not _facts_complete(doc):
+                blocked["missing_v9_facts"] = blocked.get("missing_v9_facts", 0) + 1
 
     vec_indexes = [
         str(row["index_name"])

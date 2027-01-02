@@ -1,4 +1,4 @@
-# HTTP and Python guide · 1.2.0
+# HTTP and Python guide · 1.2.1
 
 ## Run a local service
 
@@ -64,7 +64,7 @@ Review provider retention and the code of every installed extension. Treat passa
 
 ## Requests and evidence
 
-Use [OpenAPI](openapi-1.2.0.json) and the [illustrative JSON examples](examples-1.2.0.json) for this release. For a released 1.1 service use the [1.1 schema](openapi-1.1.0.json). The running service exposes `/openapi.json`. `GET /health` reports process status and package version. `GET /ready` also checks an initialized runtime, a database read and local embedding settings. It cannot confirm provider credentials, quota, actual response dimensions or chat availability. For a read-only agent, see the [MCP guide](mcp.md).
+Use [OpenAPI](openapi-1.2.1.json) and the [illustrative JSON examples](examples-1.2.1.json) for this release. For a released 1.1 service use the [1.1 schema](openapi-1.1.0.json). The running service exposes `/openapi.json`. `GET /health` reports process status and package version. `GET /ready` also checks an initialized runtime, a database read and local embedding settings. It cannot confirm provider credentials, quota, actual response dimensions or chat availability. For a read-only agent, see the [MCP guide](mcp.md).
 
 - `POST /v2/documents` accepts nonblank text, optional JSON metadata, file path, folder, document ID and allocation. The ID must be one URL segment. Omitting it creates a fresh ID. `file_path` labels the input and never causes an HTTP file read. `parked` leaves existing content untouched and stores no pending text. `processed` includes a generation and chunk and fact counts. `deferred` replaces text and removes any previous facts. Use `now` on a new submission to extract facts. It can return zero facts.
 - `POST /v2/retrieve` and `POST /v2/answer` accept nonblank queries up to 4,096 characters. Workspace and folder names use ASCII letters, digits and underscores. HTTP folders, document IDs and scope entries are limited to 512 characters. The default folder is `default`. Omitted or empty scope lists select the whole authorized folder. Do not translate an empty permission set into an empty filter.
@@ -82,7 +82,9 @@ IDs must contain 1–512 characters, including at least one non-whitespace chara
 
 ## Ranking and timing
 
-`fast` combines lexical and dense candidates by reciprocal rank fusion. `auto` starts there and can escalate on identifiers, relationship cues or weak matches. `deep` requests graph evidence even for strong lexical hits. Several queries share a read snapshot. The graph path uses eligible facts and can follow relations for up to two hops by default. Without usable facts or when the graph document limit is exceeded the engine can report `fast`. Check `meta.strategy_used`, `escalated` and `graph` for keys, hops, facts read, passages added and the limit flag.
+`fast` combines lexical and dense candidates by reciprocal rank fusion. `auto` starts there and can escalate on identifiers, relationship cues or weak matches. `deep` requests graph evidence even for strong lexical hits. The graph path uses eligible facts and can follow relations for up to two hops by default. Without usable facts or when the graph document limit is exceeded the engine can report `fast`. Check `meta.strategy_used`, `escalated` and `graph` for keys, hops, facts read, passages added and the limit flag.
+
+Within one retrieval, dense search, lexical search, scoped fallback scans and graph expansion share one Bolt read transaction. On Memgraph 3.12.0, replacing a document with different chunk IDs during that read can cause an index error. `POST /v2/retrieve` returns HTTP 503 on a storage failure. Retry the read with a fresh request. Only a successful response can establish that no passages matched.
 
 On a full page, graph evidence can replace up to 1, 2 or 5 passages for compact, standard or extended budgets. The engine keeps the first result and the first passage on the fast page containing each exact normalized query identifier, including dense-only matches. For example, if only the eighth passage mentions `ORA-01555`, graph expansion replaces a lower-priority unprotected passage instead. If every passage is protected, none is replaced. An identifier must contain both a letter and a digit. `A-1` and `A-10` are distinct. A passage outside both candidate lists cannot be recovered by fusion alone.
 

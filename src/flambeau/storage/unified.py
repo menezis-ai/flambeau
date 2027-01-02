@@ -372,10 +372,11 @@ async def write_facts_v9(
 
     def _norm_vec(item):
         emb = item.get("embedding")
-        if emb is None:
-            return None, 0.0
-        arr = np.asarray(emb, dtype=np.float32)
-        return arr.tolist(), float(np.linalg.norm(arr))
+        arr = np.asarray(emb, dtype=np.float32) if emb is not None else None
+        norm = item.get("norm")
+        if norm is None:
+            norm = np.linalg.norm(arr) if arr is not None else 0.0
+        return (arr.tolist() if arr is not None else None), float(norm)
 
     erows = []
     for idx, e in enumerate(entities):
@@ -392,7 +393,7 @@ async def write_facts_v9(
                 "description": str(e.get("description") or ""),
                 "weight": float(e.get("weight", 1.0) or 1.0),
                 "hide_description": bool(e.get("hide_description", False)),
-                "norm": float(e.get("norm", norm)),
+                "norm": norm,
                 "embedding": vec,
             }
         )
@@ -417,7 +418,7 @@ async def write_facts_v9(
                 "description": str(r.get("description") or ""),
                 "weight": float(r.get("weight", 1.0) or 1.0),
                 "hide_description": bool(r.get("hide_description", False)),
-                "norm": float(r.get("norm", norm)),
+                "norm": norm,
                 "embedding": vec,
             }
         )
@@ -1358,7 +1359,8 @@ async def topology_v9(
             "null AS src, null AS tgt, sum(f.weight) AS weight",
             allowed=allowed,
         )
-        rows.extend(dict(r) async for r in res_e)
+        async for row in res_e:
+            rows.append(dict(row))
         await res_e.consume()
         res_r = await session.run(
             "UNWIND $allowed AS doc "
@@ -1368,7 +1370,8 @@ async def topology_v9(
             "f.src AS src, f.tgt AS tgt, sum(f.weight) AS weight",
             allowed=allowed,
         )
-        rows.extend(dict(r) async for r in res_r)
+        async for row in res_r:
+            rows.append(dict(row))
         await res_r.consume()
     return rows
 

@@ -18,6 +18,13 @@ include = [
     "NOTICE",
     "README.md",
     "src/**/*",
+    "examples/lexical_parity.rs",
 ]
 
 [dependencies]
+caseless = "0.2.2"
+unicode-general-category = "1.1"
+unicode-normalization = "0.1.26"
+
+[dev-dependencies]
+serde_json = "1"

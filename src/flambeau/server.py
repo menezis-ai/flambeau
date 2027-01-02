@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import os
 from contextlib import asynccontextmanager
 from secrets import compare_digest
 from urllib.parse import unquote_to_bytes
@@ -15,7 +14,7 @@ from neo4j.exceptions import DriverError, Neo4jError
 from pydantic import TypeAdapter
 
 from . import __version__, contracts
-from .config import FlambeauConfig
+from .config import FlambeauConfig, service_api_key
 from .contracts import AnswerBody, DocumentIngestBody, RetrieveBody, ScopeBody
 from .lifecycle import jobs
 from .runtime import FlambeauRuntime
@@ -49,14 +48,7 @@ def create_app(
     plugins: PluginRegistry | None = None,
 ) -> FastAPI:
     rt = runtime or FlambeauRuntime(config=config, plugins=plugins)
-    api_key = os.getenv("FLAMBEAU_API_KEY")
-    if api_key is not None and (
-        not api_key.strip()
-        or not api_key.isascii()
-        or not api_key.isprintable()
-        or api_key != api_key.strip()
-    ):
-        raise ValueError("FLAMBEAU_API_KEY must be a non-empty ASCII header value")
+    api_key = service_api_key()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -196,7 +188,7 @@ def create_app(
             hooks_status=hooks_status,
         )
 
-    @router.post("/retrieve")
+    @router.post("/retrieve", response_model_exclude_unset=True)
     async def retrieve(body: RetrieveBody) -> contracts.RetrieveResult:
         """Return passages, sources and generations. This calls the embedder only."""
         return await rt.retrieve(
@@ -205,6 +197,7 @@ def create_app(
             strategy=body.strategy,
             top_k=contracts.BUDGETS[body.budget],
             filters=body.scope.filters(),
+            **({"include_trace": True} if body.include_trace else {}),
         )
 
     event = _ndjson_schema()

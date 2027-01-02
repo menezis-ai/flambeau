@@ -1,6 +1,6 @@
 # Workspace maintenance and recovery
 
-Use this guide with Flambeau 1.1.0, core schema v9. The maintenance CLI
+Use this guide with Flambeau 1.2.0, core schema v9. The maintenance CLI
 writes directly to Memgraph. It uses the process environment and bypasses the
 HTTP service. Use a separate shell with maintenance credentials, and keep a
 record of the target and the JSON reports.

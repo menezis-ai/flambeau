@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Command-line interface for Flambeau (`flambeau serve|migrate|purge-legacy-stores`)."""
+"""Command-line interface for the HTTP service, MCP adapter and maintenance tools."""
 
 from __future__ import annotations
 
@@ -27,6 +27,15 @@ def build_parser() -> argparse.ArgumentParser:
     serve = sub.add_parser("serve", help="Run the headless FastAPI server")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8000)
+
+    sub.add_parser(
+        "mcp",
+        help="Serve read-only retrieval and answer tools over stdio",
+        description=(
+            "Connect to an existing service over HTTP. Set FLAMBEAU_BASE_URL "
+            "and FLAMBEAU_MCP_FOLDER, plus FLAMBEAU_API_KEY for keyed services."
+        ),
+    )
 
     mig = sub.add_parser("migrate", help="Apply idempotent v9 schema migration")
     mig.add_argument("--workspace", default=None)
@@ -118,6 +127,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 0
     try:
+        if args.command == "mcp":
+            from .mcp import run_stdio
+
+            run_stdio()
+            return 0
         return asyncio.run(_run_async(args))
     except (
         schema_runner.SchemaLeaseBusy,

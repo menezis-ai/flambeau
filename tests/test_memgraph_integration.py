@@ -506,6 +506,25 @@ async def test_every_strategy_enforces_scope_and_chunk_ownership(scoped_runtime)
 
 
 @pytest.mark.asyncio
+async def test_full_identifier_page_prevents_graph_eviction(
+    scoped_runtime, monkeypatch
+):
+    monkeypatch.setenv("FLAMBEAU_GRAPH_MAX_HOPS", "2")
+    rt = scoped_runtime
+    query = "Compare AX-50 and BY-41"
+    fast = await rt.retrieve(query, strategy="fast", top_k=2)
+    assert {s["chunk_id"] for s in fast["sources"]} == {"first", "other"}
+    for strategy in ("auto", "deep"):
+        hits = await rt.retrieve(query, strategy=strategy, top_k=2, include_trace=True)
+        assert hits["meta"]["strategy_used"] == "deep"
+        assert hits["meta"]["graph"]["facts_hydrated"] > 0
+        assert hits["meta"]["graph"]["passages_added"] == 0
+        assert hits["sources"] == fast["sources"]
+        assert hits["doc_generations"] == {"A": "ga", "B": "gb"}
+        assert {t["selected_by"] for t in hits["trace"]} == {"fast"}
+
+
+@pytest.mark.asyncio
 async def test_deep_follows_relations_and_reports_actual_work(
     scoped_runtime, monkeypatch
 ):
@@ -531,6 +550,14 @@ async def test_deep_follows_relations_and_reports_actual_work(
         "passages_added": 1,
         "limited": False,
     }
+    traced = await rt.retrieve(
+        query, strategy="deep", filters=scope, top_k=2, include_trace=True
+    )
+    assert "trace" not in deep
+    assert traced["sources"] == deep["sources"]
+    assert [t["selected_by"] for t in traced["trace"]] == ["fast", "graph"]
+    assert traced["trace"][0]["matched_identifiers"] == ["ax-50"]
+    assert traced["trace"][1]["dense_rank"] is None
     strict = RetrievalFilters(doc_any=scope.doc_any, min_score=0.9)
     high_score = await rt.retrieve(query, strategy="deep", filters=strict)
     assert [s["chunk_id"] for s in high_score["sources"]] == ["first"]
@@ -614,7 +641,7 @@ async def test_scope_revocation_before_retrieval_or_answer_emission(
     with pytest.raises(
         RuntimeError, match="conflict: evidence changed during retrieval"
     ):
-        await rt.retrieve("Alpha", strategy="deep")
+        await rt.retrieve("Alpha", strategy="deep", include_trace=True)
 
 
 # ── 2. MemgraphKVStorage + SourceGraphIndex + LazySourceGraph live Memgraph ──

@@ -36,6 +36,17 @@ def test_versioned_examples_match_published_schema():
         content = operation["responses"]["200"]["content"]
         for key in responses:
             check(content["application/json"]["schema"], cases[name][key])
+        if name == "retrieve":
+            assert "include_trace" not in cases[name]["request"]
+            assert "trace" not in cases[name]["result"]
+            assert "trace" not in cases[name]["empty"]
+            check(request_schema, cases[name]["trace_request"])
+            check(content["application/json"]["schema"], cases[name]["trace_result"])
+            assert cases[name]["trace_request"]["include_trace"] is True
+            traced = cases[name]["trace_result"]
+            assert [row["n"] for row in traced["trace"]] == [
+                passage["n"] for passage in traced["passages"]
+            ]
         if name == "answer":
             check(request_schema, cases[name]["stream_request"])
             event = content["application/x-ndjson"]["x-ndjson-event"]

@@ -104,6 +104,7 @@ class FlambeauClient:
         budget: str = "standard",
         docs: list[str] | None = None,
         tags: list[str] | None = None,
+        include_trace: bool = False,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "query": query,
@@ -111,6 +112,11 @@ class FlambeauClient:
             "budget": budget,
             "scope": {"docs": docs or [], "tags": tags or []},
         }
+        if not isinstance(include_trace, bool):
+            raise ValueError("include_trace must be a boolean")
+        if include_trace:
+            # Older servers reject unknown fields, including explicit false.
+            payload["include_trace"] = True
         if folder is not None:
             payload["folder"] = folder
         r = self._client.post("/v2/retrieve", json=payload, headers=self._headers)

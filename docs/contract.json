@@ -1,8 +1,8 @@
 {
   "sha256": {
-    "examples-1.2.0.json": "7c2294ed358a0ebb4ef3fa01e3dbdfb87de62f6f088ccd76302f80f034ae9a05",
-    "llms.txt": "b3a64a88d8368da45e48546a84e93fb61338585ca77e3e1ca2b9667e66bb6c6d",
-    "openapi-1.2.0.json": "54c9d37b617450de9f8fae6e321a11ee217cf35eba502fb45f5b94d148a33a65"
+    "examples-1.2.1.json": "48d3ac39e45b889a454eef4e170d8bfc496dcf32db52ec0ef77a26a4bd4f3b90",
+    "llms.txt": "aac605114a074a338c5f8e091518f10dbba2b15200bb20613345f64675998a69",
+    "openapi-1.2.1.json": "fb0bb9fa93c7c052e1de898bc143ffbd5d66939150d971d602d4a8b44623706c"
   },
-  "version": "1.2.0"
+  "version": "1.2.1"
 }

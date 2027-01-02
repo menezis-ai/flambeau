@@ -40,7 +40,7 @@ variables and run `uvx --from . flambeau mcp` at the repository root.
 The host can run `uvx flambeau mcp` directly. The
 [official Python MCP SDK](https://pypi.org/project/mcp/) is included in
 the standard dependencies. For reproducible deployments pin the version
-with `uvx flambeau@1.2.0 mcp`.
+with `uvx flambeau@1.2.1 mcp`.
 
 ### Claude Code
 

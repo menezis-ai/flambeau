@@ -1009,7 +1009,8 @@ async def topology(workspace: str, docs: list[dict]) -> list[dict]:
                 "RETURN doc_id, kind, name, src, tgt, weight",
                 allowed=_allowed(legacy_docs),
             )
-            rows.extend(dict(row) async for row in result)
+            async for row in result:
+                rows.append(dict(row))
             await result.consume()
     return rows
 

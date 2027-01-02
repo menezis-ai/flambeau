@@ -23,28 +23,6 @@ from flambeau.storage import unified
 pytestmark = pytest.mark.integration
 
 
-@pytest.fixture
-def workspace(monkeypatch):
-    ws = f"schema_{uuid4().hex[:12]}"
-    monkeypatch.setenv("FLAMBEAU_WORKSPACE", ws)
-    monkeypatch.setenv("FLAMBEAU_DEFAULT_FOLDER", "main")
-    monkeypatch.setenv("FLAMBEAU_VECTOR_INDEX_CAPACITY", "256")
-    monkeypatch.setenv("EMBEDDING_DIM", "4")
-    monkeypatch.delenv("FLAMBEAU_API_KEY", raising=False)
-    return ws
-
-
-@pytest.fixture
-async def ws(workspace):
-    try:
-        yield workspace
-    finally:
-        try:
-            await _wipe_workspace(workspace)
-        finally:
-            await pool.close_driver()
-
-
 class Extension:
     def __init__(self, number, name, callback):
         self.step = runner.Migration(number, name, callback)
@@ -263,6 +241,44 @@ async def test_v8_document_without_generation_stays_visible_and_purge_checks_chu
     )
     assert blocked["blocked"] == {"missing_v9_chunks": 1}
     assert blocked["nodes_freed"] == 0
+
+
+async def test_cli_rechecks_chunk_content_after_preview_on_later_pages(ws, capsys):
+    # Put the damaged document beyond the first 128-document inventory page.
+    async with pool.get_session() as session:
+        await (
+            await session.run(
+                "UNWIND $ids AS id "
+                f"CREATE (:`DocStatus_{ws}` {{id:id, status:'processed', "
+                "chunks_list:[id], chunks_count:1, __graph_deferred:true}), "
+                f"(:`Vec_{ws}_chunks` {{id:id, full_doc_id:id, content:'paper', "
+                "embedding:[1.0,0.0,0.0,0.0]})",
+                ids=[f"doc{i:03}" for i in range(129)],
+            )
+        ).consume()
+    await runner.run_migration(ws)
+
+    async def run(*flags):
+        args = cli.build_parser().parse_args(
+            ["purge-legacy-stores", "--workspace", ws, *flags]
+        )
+        code = await cli._run_async(args)
+        return code, json.loads(capsys.readouterr().out)
+
+    code, preview = await run("--dry-run")
+    assert code == 0 and preview["nodes"] == 129
+    async with pool.get_session() as session:
+        await (
+            await session.run(
+                f"MATCH (c:`Chunk_{ws}` {{id:'doc128'}}) REMOVE c.content"
+            )
+        ).consume()
+
+    code, applied = await run("--apply", "--confirm", preview["fingerprint"])
+    assert code == 3 and applied["nodes_freed"] == 0
+    assert applied["blocked"] == {"missing_v9_chunks": 1}
+    code, after = await run("--dry-run")
+    assert code == 3 and after["targets"] == preview["targets"]
 
 
 def test_serve_discovery_hooks_and_failed_cleanup_are_observable(

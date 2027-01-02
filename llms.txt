@@ -1,6 +1,6 @@
 # Flambeau
 
-> Task reference for Flambeau 1.2.0. Check GET /health and the running service's /openapi.json first. The 1.0.x releases, including 1.0.1, have a different contract.
+> Task reference for Flambeau 1.2.1. Check GET /health and the running service's /openapi.json first. The 1.0.x releases, including 1.0.1, have a different contract.
 
 ## Read-only MCP
 
@@ -31,12 +31,12 @@
 
 ## References
 
-- [MCP configuration](https://github.com/menezis-ai/flambeau/blob/v1.2.0/docs/mcp.md)
+- [MCP configuration](https://github.com/menezis-ai/flambeau/blob/v1.2.1/docs/mcp.md)
 - [Released 1.1.0 reference](https://github.com/menezis-ai/flambeau/blob/v1.1.0/llms.txt)
-- [OpenAPI](https://flambeau.dev/openapi-1.2.0.json)
-- [Examples](https://flambeau.dev/examples-1.2.0.json)
+- [OpenAPI](https://raw.githubusercontent.com/menezis-ai/flambeau/v1.2.1/docs/openapi-1.2.1.json)
+- [Examples](https://raw.githubusercontent.com/menezis-ai/flambeau/v1.2.1/docs/examples-1.2.1.json)
 - [Setup and authorization](https://flambeau.dev/docs#quickstart)
 - [HTTP errors](https://flambeau.dev/docs#errors)
 - [SDK](https://flambeau.dev/docs#sdk)
-- [Operations](https://github.com/menezis-ai/flambeau/blob/v1.2.0/docs/operations.md)
-- [Repository instructions for code changes](https://github.com/menezis-ai/flambeau/blob/v1.2.0/AGENTS.md)
+- [Operations](https://github.com/menezis-ai/flambeau/blob/v1.2.1/docs/operations.md)
+- [Repository instructions for code changes](https://github.com/menezis-ai/flambeau/blob/v1.2.1/AGENTS.md)

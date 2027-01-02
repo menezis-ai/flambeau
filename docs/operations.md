@@ -1,6 +1,6 @@
 # Workspace maintenance and recovery
 
-Use this guide with Flambeau 1.2.0, core schema v9. The maintenance CLI
+Use this guide with the Flambeau 1.2 series, core schema v9. The maintenance CLI
 writes directly to Memgraph. It uses the process environment and bypasses the
 HTTP service. Use a separate shell with maintenance credentials, and keep a
 record of the target and the JSON reports.
@@ -164,18 +164,36 @@ Keep a pre-purge backup and stop all writers again. Verify representative
 documents, source IDs, visible folders and fact counts on the restored copy.
 The preview inspects the workspace's old vector chunks, text chunks, source
 graph facts, index markers, source graph records and legacy vector indexes.
-It checks active chunk IDs and counts where recorded, published fact counts,
-job activity and deletion claims. It cannot certify the contents or replace
-a restore test.
+Run a new preview with the build you intend to use for cleanup. Version
+1.2.1 adds checks that can reject a plan accepted by 1.2.0.
 
 ```sh
 flambeau purge-legacy-stores --workspace "$FLAMBEAU_WORKSPACE" --dry-run
 ```
 
 Review `targets`, `indexes`, `nodes`, `blocked` and `fingerprint`. A blocked
-plan exits with code 3. Resolve outstanding work or investigate missing v9
-data before continuing. When the report matches the expected inventory,
-set `FINGERPRINT` to the exact value from this run.
+plan exits with code 3 and leaves the legacy stores intact. Each chunk or
+fact count in `blocked` counts affected documents.
+
+- For `busy_jobs` or `busy_documents`, drain jobs and resolve deletion claims.
+- For `missing_v9_chunks`, check the published generation against the
+  recorded IDs and count. Each listed ID needs one copy with content and
+  a nonempty embedding. For externally stored vectors, check that the
+  corresponding legacy vector record also omitted the embedding. An empty
+  list cannot justify dropping a document's remaining legacy vectors.
+- For `missing_v9_facts`, check the fact generation and count against the
+  published entity and relation rows and any count on the matching legacy
+  index marker. A document with deferred graph extraction can lack facts.
+  Older documents with no deferral flag and no graph data can also lack
+  fact metadata.
+
+If a migration stopped on a missing fact norm, [resume the pending
+step](#resume-an-interrupted-migration) with 1.2.1. A completed step will
+be skipped. If the workspace is already current but verification fails,
+investigate on a restored copy before deleting anything. The checks cannot
+certify custom metadata, vector values or external storage. When the report
+matches the expected inventory and `blocked` is empty, set `FINGERPRINT`
+to the exact value from this run.
 
 ```sh
 flambeau purge-legacy-stores --workspace "$FLAMBEAU_WORKSPACE" --apply --confirm "$FINGERPRINT"
@@ -184,7 +202,9 @@ flambeau purge-legacy-stores --workspace "$FLAMBEAU_WORKSPACE" --dry-run
 
 Apply recomputes the plan under the lease. A stale fingerprint is refused.
 Deletion commits in batches. After an interruption, recover the lease if
-needed, repeat the preview and review the **new** fingerprint. Check for
+needed, repeat the preview and review the **new** fingerprint. If an
+interrupted purge removed the legacy records needed to verify external
+vectors, use the pre-purge backup to reconcile them. Check for
 zero remaining targets and an empty index list. Memory figures cover the
 database and may change independently of the deleted node count.
 
